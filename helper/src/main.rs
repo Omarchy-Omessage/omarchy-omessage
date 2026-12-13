@@ -12,6 +12,7 @@
 //!   omessaged add <who> [name]          add a contact (npub, hex or NIP-05)
 //!   omessaged rename <who> <name>       set a contact nickname
 //!   omessaged read <who>                mark a conversation read
+//!   omessaged read-all                  mark all conversations read
 //!   omessaged delete <who>              delete a conversation locally
 //!   omessaged accept <who>              accept a message request
 //!   omessaged block <who>               block a sender and drop their messages
@@ -97,6 +98,7 @@ async fn run(cmd: &str, rest: &[String]) -> anyhow::Result<i32> {
             let Some(who) = rest.first() else { usage() };
             request(json!({"cmd": cmd, "who": who})).await
         }
+        "read-all" => request(json!({"cmd": "read_all"})).await,
         "id" => {
             let keys =
                 identity::load().map_err(|_| anyhow::anyhow!("no identity yet; start the omessaged service once"))?;

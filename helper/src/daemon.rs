@@ -29,6 +29,11 @@ const MAX_REQUEST_BYTES: u64 = 256 * 1024;
 /// Longest profile name we keep for a contact.
 const MAX_NAME_CHARS: usize = 64;
 const INBOX_CACHE_SECS: i64 = 3600;
+/// Retry missed profile lookups after an hour; refresh known profiles weekly.
+const PROFILE_MISS_RETRY_SECS: i64 = 3600;
+const PROFILE_REFRESH_SECS: i64 = 7 * 86_400;
+/// Give up on a pending self-copy wrap after this many failed publish attempts.
+const SELF_WRAP_MAX_ATTEMPTS: i64 = 8;
 /// How long a handled gift wrap id is remembered.
 const SEEN_WRAP_MAX_AGE_SECS: i64 = 30 * 86_400;
 
@@ -61,6 +66,9 @@ pub struct App {
     /// never authenticate and never ask for anything addressed to you.
     lookup: Client,
     store: Mutex<Store>,
+    /// Hex pubkey of the conversation currently focused in an open panel, so
+    /// desktop notifications stay quiet while actively chatting in that thread.
+    focused_peer: Mutex<Option<String>>,
     cfg: Config,
     changed: broadcast::Sender<Change>,
     started: Timestamp,
@@ -107,6 +115,7 @@ pub async fn run() -> anyhow::Result<()> {
         client,
         lookup,
         store: Mutex::new(store),
+        focused_peer: Mutex::new(None),
         cfg,
         changed,
         started: Timestamp::now(),
@@ -180,6 +189,18 @@ impl App {
     /// One conversation changed (or was removed).
     fn notify_peer(&self, pk: &PublicKey) {
         let _ = self.changed.send(Change::Peer(pk.to_hex()));
+    }
+
+    fn set_focused(&self, peer_hex: Option<String>) {
+        *self.focused_peer.lock().unwrap_or_else(|e| e.into_inner()) = peer_hex;
+    }
+
+    fn is_focused(&self, peer_hex: &str) -> bool {
+        self.focused_peer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(peer_hex)
     }
 
     async fn subscribe(&self) {
@@ -261,6 +282,7 @@ impl App {
         if sig != last_sig {
             self.notify_changed();
         }
+        self.flush_due_self_wraps().await;
         if tick.is_multiple_of(12) {
             let _ = self.db().kv_set("last_seen", &Timestamp::now().as_secs().to_string());
             self.fetch_profiles().await;
@@ -269,6 +291,36 @@ impl App {
             let _ = self.db().prune_seen(SEEN_WRAP_MAX_AGE_SECS);
         }
         sig
+    }
+
+    /// Publish any delayed self-copy wraps whose send window has arrived.
+    /// Persisted in SQLite so a restart or suspend during the 5–60s privacy
+    /// delay never silently drops a backup copy.
+    async fn flush_due_self_wraps(&self) {
+        if self.cfg.inbox_relays.is_empty() {
+            return;
+        }
+        let now = Timestamp::now().as_secs() as i64;
+        let due = match self.db().due_self_wraps(now) {
+            Ok(rows) if !rows.is_empty() => rows,
+            _ => return,
+        };
+        let mine: Vec<&str> = self.cfg.inbox_relays.iter().map(|s| s.as_str()).collect();
+        for (id, event_json, attempts) in due {
+            let Ok(event) = Event::from_json(&event_json) else {
+                let _ = self.db().remove_self_wrap(&id);
+                continue;
+            };
+            match self.client.send_event(&event).to(mine.iter().copied()).await {
+                Ok(out) if !out.success.is_empty() => {
+                    let _ = self.db().remove_self_wrap(&id);
+                }
+                _ => {
+                    let backoff = 30i64.saturating_mul(1i64 << attempts.clamp(0, 6));
+                    let _ = self.db().bump_self_wrap(&id, now + backoff, SELF_WRAP_MAX_ATTEMPTS);
+                }
+            }
+        }
     }
 
     async fn relay_signature(&self) -> String {
@@ -297,7 +349,8 @@ impl App {
     async fn fetch_profiles(&self) {
         let missing: Vec<PublicKey> = {
             let st = self.db();
-            st.contacts_without_profile().unwrap_or_default()
+            st.contacts_needing_profile(PROFILE_MISS_RETRY_SECS, PROFILE_REFRESH_SECS)
+                .unwrap_or_default()
         }
         .iter()
         .filter_map(|h| PublicKey::from_hex(h).ok())
@@ -326,9 +379,10 @@ impl App {
                 found.insert(ev.pubkey);
             }
         }
-        // Remember the miss so we do not ask again every minute.
+        // Record the attempt without wiping an existing name; misses retry after
+        // PROFILE_MISS_RETRY_SECS instead of being forgotten forever.
         for pk in missing.iter().filter(|p| !found.contains(*p)) {
-            let _ = st.set_profile_name(&pk.to_hex(), "");
+            let _ = st.touch_profile_fetched(&pk.to_hex());
         }
         drop(st);
         if !found.is_empty() {
@@ -428,7 +482,8 @@ impl App {
             self.db().trim_requests(&peer_hex, MAX_REQUEST_MESSAGES, MAX_REQUESTS)?;
         }
         let recent = created_at.as_secs() + 600 >= self.started.as_secs();
-        let notice = if outgoing || !recent || !self.cfg.notifications {
+        let focused = self.is_focused(&peer_hex);
+        let notice = if outgoing || !recent || !self.cfg.notifications || focused {
             None
         } else if is_request {
             // One generic notice per new sender, with nothing they control.
@@ -551,6 +606,9 @@ impl App {
             anyhow::bail!("could not rebuild message {id}");
         }
         self.db().set_status(id, "sending")?;
+        // Re-discover the recipient's inbox relays on retry instead of hitting
+        // stale cached relays that may have just rejected or dropped the send.
+        let _ = self.db().invalidate_inbox(&peer);
         self.notify_peer(&pk);
         self.deliver(pk, rumor, new_id).await
     }
@@ -564,18 +622,21 @@ impl App {
             _ => "failed",
         };
         self.db().set_status(&id, status)?;
+        if status == "failed" {
+            let _ = self.db().invalidate_inbox(&pk.to_hex());
+        }
         self.notify_peer(&pk);
         let (accepted, errors) = match result {
             Ok((accepted, errors, self_wrap)) => {
-                // Our own copy (for restore) goes to our inbox relays over our
-                // own connections, after a random delay so a relay that gets
-                // both wraps can't pair them up by timing alone. Best effort.
-                let client = self.client.clone();
-                let mine = self.cfg.inbox_relays.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(self_copy_delay_secs())).await;
-                    let _ = client.send_event(&self_wrap).to(mine.iter().map(|s| s.as_str())).await;
-                });
+                // Persist our own copy (for restore) and publish it after a
+                // random delay from housekeeping so a relay that gets both
+                // wraps can't pair them by timing, and restarts don't drop it.
+                if status == "sent" {
+                    let send_after = (Timestamp::now().as_secs() + self_copy_delay_secs()) as i64;
+                    let _ = self
+                        .db()
+                        .enqueue_self_wrap(&self_wrap.id.to_hex(), &self_wrap.as_json(), send_after);
+                }
                 (accepted, errors)
             }
             Err(e) => (vec![], vec![e.to_string()]),
@@ -712,6 +773,24 @@ impl App {
                     }
                     Ok(json!({"ok": true, "marked": n}))
                 }
+                "read_all" => {
+                    let peers = self.db().mark_all_read()?;
+                    for hex in &peers {
+                        let _ = self.changed.send(Change::Peer(hex.clone()));
+                    }
+                    Ok(json!({"ok": true, "marked": peers.len()}))
+                }
+                "focus" => {
+                    let peer = s("peer");
+                    let trimmed = peer.trim();
+                    if trimmed.is_empty() {
+                        self.set_focused(None);
+                    } else {
+                        let pk = PublicKey::parse(trimmed)?;
+                        self.set_focused(Some(pk.to_hex()));
+                    }
+                    Ok(json!({"ok": true}))
+                }
                 "delete" => {
                     let (pk, _) = resolve(&s("who")).await?;
                     self.db().delete_conversation(&pk.to_hex())?;
@@ -736,31 +815,38 @@ impl App {
                 // this watcher fell behind and missed changes.
                 let mut rx = self.changed.subscribe();
                 let mut payload = self.snapshot().await;
-                loop {
-                    w.write_all(format!("{payload}\n").as_bytes()).await?;
-                    w.flush().await?;
-                    let mut peers = HashSet::new();
-                    let mut full = false;
-                    match rx.recv().await {
-                        Ok(change) => collect_change(change, &mut peers),
-                        Err(broadcast::error::RecvError::Lagged(_)) => full = true,
-                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                    }
-                    // Coalesce bursts (initial sync can deliver many wraps).
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                let watch_res: anyhow::Result<()> = async {
                     loop {
-                        match rx.try_recv() {
+                        w.write_all(format!("{payload}\n").as_bytes()).await?;
+                        w.flush().await?;
+                        let mut peers = HashSet::new();
+                        let mut full = false;
+                        match rx.recv().await {
                             Ok(change) => collect_change(change, &mut peers),
-                            Err(broadcast::error::TryRecvError::Lagged(_)) => full = true,
-                            Err(_) => break,
+                            Err(broadcast::error::RecvError::Lagged(_)) => full = true,
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
+                        // Coalesce bursts (initial sync can deliver many wraps).
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        loop {
+                            match rx.try_recv() {
+                                Ok(change) => collect_change(change, &mut peers),
+                                Err(broadcast::error::TryRecvError::Lagged(_)) => full = true,
+                                Err(_) => break,
+                            }
+                        }
+                        payload = if full {
+                            self.snapshot().await
+                        } else {
+                            self.update(&peers).await
+                        };
                     }
-                    payload = if full {
-                        self.snapshot().await
-                    } else {
-                        self.update(&peers).await
-                    };
+                    Ok(())
                 }
+                .await;
+                // If the panel disconnects or reloads, never leave notifications muted.
+                self.set_focused(None);
+                return watch_res;
             }
             let resp = self.dispatch(&req).await;
             w.write_all(format!("{resp}\n").as_bytes()).await?;

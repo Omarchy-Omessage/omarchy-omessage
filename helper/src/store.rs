@@ -69,6 +69,12 @@ impl Store {
                relays TEXT NOT NULL,
                fetched_at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS pending_self_wraps (
+               id TEXT PRIMARY KEY,
+               event_json TEXT NOT NULL,
+               send_after INTEGER NOT NULL,
+               attempts INTEGER NOT NULL DEFAULT 0
+             );
              CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         )?;
         // v0.1 databases predate message requests. Every contact they hold
@@ -78,6 +84,12 @@ impl Store {
             .exists([])?;
         if !has_accepted {
             conn.execute_batch("ALTER TABLE contacts ADD COLUMN accepted INTEGER NOT NULL DEFAULT 1;")?;
+        }
+        let has_profile_fetched_at: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('contacts') WHERE name='profile_fetched_at'")?
+            .exists([])?;
+        if !has_profile_fetched_at {
+            conn.execute_batch("ALTER TABLE contacts ADD COLUMN profile_fetched_at INTEGER;")?;
         }
         Ok(Self { conn })
     }
@@ -153,6 +165,29 @@ impl Store {
         Ok(self
             .conn
             .execute("UPDATE messages SET read=1 WHERE peer=?1 AND read=0", params![peer])?)
+    }
+
+    /// Mark all unread incoming messages from accepted contacts as read.
+    /// Returns the hex pubkeys of conversations whose unread count changed.
+    pub fn mark_all_read(&self) -> anyhow::Result<Vec<String>> {
+        let peers: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT m.peer FROM messages m JOIN contacts c ON c.pubkey=m.peer
+                 WHERE m.read=0 AND m.outgoing=0 AND c.accepted=1",
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        if !peers.is_empty() {
+            self.conn.execute(
+                "UPDATE messages SET read=1
+                 WHERE read=0 AND outgoing=0
+                   AND peer IN (SELECT pubkey FROM contacts WHERE accepted=1)",
+                [],
+            )?;
+        }
+        Ok(peers)
     }
 
     pub fn delete_conversation(&self, peer: &str) -> anyhow::Result<()> {
@@ -256,17 +291,45 @@ impl Store {
 
     pub fn set_profile_name(&self, pubkey: &str, name: &str) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE contacts SET profile_name=?2 WHERE pubkey=?1",
+            "UPDATE contacts SET profile_name=?2, profile_fetched_at=strftime('%s','now') WHERE pubkey=?1",
             params![pubkey, name],
         )?;
         Ok(())
     }
 
+    /// Record a profile lookup attempt without wiping an existing profile name.
+    pub fn touch_profile_fetched(&self, pubkey: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE contacts
+             SET profile_name = COALESCE(profile_name, ''),
+                 profile_fetched_at = strftime('%s','now')
+             WHERE pubkey=?1",
+            params![pubkey],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn contacts_without_profile(&self) -> anyhow::Result<Vec<String>> {
         let mut st = self
             .conn
             .prepare("SELECT pubkey FROM contacts WHERE profile_name IS NULL AND accepted=1")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Accepted contacts whose profile has never been fetched, missed longer
+    /// ago than `miss_retry_secs`, or is older than `refresh_secs`.
+    pub fn contacts_needing_profile(&self, miss_retry_secs: i64, refresh_secs: i64) -> anyhow::Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT pubkey FROM contacts
+             WHERE accepted=1 AND (
+               profile_name IS NULL
+               OR (profile_name = '' AND (profile_fetched_at IS NULL OR profile_fetched_at < strftime('%s','now') - ?1))
+               OR (profile_name != '' AND (profile_fetched_at IS NULL OR profile_fetched_at < strftime('%s','now') - ?2))
+             )",
+        )?;
+        let rows = st.query_map(params![miss_retry_secs, refresh_secs], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 
@@ -286,6 +349,47 @@ impl Store {
         self.conn.execute(
             "INSERT OR REPLACE INTO inbox_cache(pubkey, relays, fetched_at) VALUES (?1, ?2, strftime('%s','now'))",
             params![pubkey, serde_json::to_string(relays)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn invalidate_inbox(&self, pubkey: &str) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM inbox_cache WHERE pubkey=?1", params![pubkey])?;
+        Ok(())
+    }
+
+    pub fn enqueue_self_wrap(&self, id: &str, event_json: &str, send_after: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pending_self_wraps(id, event_json, send_after, attempts) VALUES (?1, ?2, ?3, 0)",
+            params![id, event_json, send_after],
+        )?;
+        Ok(())
+    }
+
+    pub fn due_self_wraps(&self, now: i64) -> anyhow::Result<Vec<(String, String, i64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, event_json, attempts FROM pending_self_wraps
+             WHERE send_after <= ?1 ORDER BY send_after ASC LIMIT 20",
+        )?;
+        let rows = st.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn remove_self_wrap(&self, id: &str) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM pending_self_wraps WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn bump_self_wrap(&self, id: &str, next_after: i64, max_attempts: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE pending_self_wraps SET attempts = attempts + 1, send_after = ?2 WHERE id=?1",
+            params![id, next_after],
+        )?;
+        self.conn.execute(
+            "DELETE FROM pending_self_wraps WHERE id=?1 AND attempts >= ?2",
+            params![id, max_attempts],
         )?;
         Ok(())
     }
@@ -587,5 +691,61 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0], all[1]);
         assert!(st.conversations(10, Some("gone"), &npub).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mark_all_read_only_clears_accepted_conversations() {
+        let st = mem();
+        st.insert_message(&msg("m1", "p1", false, "received"), true).unwrap();
+        st.insert_message(&msg("m2", "p2", false, "received"), true).unwrap();
+        st.insert_message(&msg("m3", "req", false, "received"), false).unwrap();
+        assert_eq!(st.unread_total().unwrap(), 2);
+
+        let mut peers = st.mark_all_read().unwrap();
+        peers.sort();
+        assert_eq!(peers, vec!["p1", "p2"]);
+        assert_eq!(st.unread_total().unwrap(), 0);
+        assert!(st.mark_all_read().unwrap().is_empty());
+
+        // Accepting the request later still exposes its unread message.
+        st.ensure_contact("req", true).unwrap();
+        assert_eq!(st.unread_total().unwrap(), 1);
+    }
+
+    #[test]
+    fn inbox_cache_invalidation_and_profile_refresh() {
+        let st = mem();
+        st.cache_inbox("p1", &["wss://old.example".to_string()]).unwrap();
+        assert!(st.cached_inbox("p1", 3600).unwrap().is_some());
+        st.invalidate_inbox("p1").unwrap();
+        assert!(st.cached_inbox("p1", 3600).unwrap().is_none());
+
+        st.ensure_contact("p1", true).unwrap();
+        assert_eq!(st.contacts_needing_profile(3600, 86_400).unwrap(), vec!["p1"]);
+        st.touch_profile_fetched("p1").unwrap();
+        assert!(st.contacts_needing_profile(3600, 86_400).unwrap().is_empty());
+        // Simulate an aged miss.
+        st.conn
+            .execute("UPDATE contacts SET profile_fetched_at = profile_fetched_at - 7200 WHERE pubkey='p1'", [])
+            .unwrap();
+        assert_eq!(st.contacts_needing_profile(3600, 86_400).unwrap(), vec!["p1"]);
+        st.set_profile_name("p1", "Alice").unwrap();
+        assert!(st.contacts_needing_profile(3600, 86_400).unwrap().is_empty());
+        // Touching does not wipe an existing name.
+        st.touch_profile_fetched("p1").unwrap();
+        assert_eq!(convs(&st)[0]["name"], "Alice");
+    }
+
+    #[test]
+    fn pending_self_wraps_queue_and_expire() {
+        let st = mem();
+        st.enqueue_self_wrap("w1", "{\"id\":\"w1\"}", 100).unwrap();
+        assert!(st.due_self_wraps(99).unwrap().is_empty());
+        assert_eq!(st.due_self_wraps(100).unwrap().len(), 1);
+        st.bump_self_wrap("w1", 200, 2).unwrap();
+        assert!(st.due_self_wraps(150).unwrap().is_empty());
+        assert_eq!(st.due_self_wraps(200).unwrap()[0].2, 1);
+        st.bump_self_wrap("w1", 300, 2).unwrap();
+        assert!(st.due_self_wraps(999).unwrap().is_empty());
     }
 }
