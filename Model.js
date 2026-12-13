@@ -1,5 +1,8 @@
 .pragma library
 
+var MAX_MESSAGE_BYTES = 16 * 1024
+var GROUP_WINDOW_SECS = 180
+
 function findConversation(list, peer) {
   if (!list || !peer) return null
   for (var i = 0; i < list.length; i++) if (list[i].peer === peer) return list[i]
@@ -21,18 +24,117 @@ function oneLine(text) {
   return String(text || "").replace(/\s+/g, " ").trim()
 }
 
-function stamp(ts) {
+function utf8ByteLength(text) {
+  var s = String(text || "")
+  var bytes = 0
+  for (var i = 0; i < s.length; i++) {
+    var code = s.charCodeAt(i)
+    if (code <= 0x7f) {
+      bytes += 1
+    } else if (code <= 0x7ff) {
+      bytes += 2
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      var next = s.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i++
+      } else {
+        bytes += 3
+      }
+    } else {
+      bytes += 3
+    }
+  }
+  return bytes
+}
+
+function isSameCalendarDay(a, b) {
+  return a.getFullYear() === b.getFullYear()
+    && a.getMonth() === b.getMonth()
+    && a.getDate() === b.getDate()
+}
+
+function stamp(ts, loc) {
   if (!ts) return ""
   var d = new Date(ts * 1000)
   var now = new Date()
-  var sameDay = d.toDateString() === now.toDateString()
-  return sameDay ? Qt.formatTime(d, "HH:mm") : Qt.formatDateTime(d, "d MMM HH:mm")
+  if (loc) {
+    return isSameCalendarDay(d, now)
+      ? d.toLocaleTimeString(loc, "HH:mm")
+      : d.toLocaleString(loc, "d MMM HH:mm")
+  }
+  return isSameCalendarDay(d, now)
+    ? Qt.formatTime(d, "HH:mm")
+    : Qt.formatDateTime(d, "d MMM HH:mm")
+}
+
+function dayLabel(ts, loc) {
+  if (!ts) return ""
+  var d = new Date(ts * 1000)
+  var now = new Date()
+  if (isSameCalendarDay(d, now)) return "Today"
+  var yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (isSameCalendarDay(d, yesterday)) return "Yesterday"
+  var fmt = d.getFullYear() === now.getFullYear() ? "ddd, d MMM" : "d MMM yyyy"
+  return loc ? d.toLocaleDateString(loc, fmt) : Qt.formatDate(d, fmt)
 }
 
 function statusLabel(status) {
   if (status === "sending") return "sending…"
   if (status === "failed") return "not delivered · retry"
   return "sent"
+}
+
+// Enrich a conversation's messages with day dividers and burst grouping so
+// consecutive messages from the same sender within 3 minutes cluster cleanly.
+function buildThreadItems(messages, loc) {
+  if (!messages || messages.length === 0) return []
+  var out = []
+  for (var i = 0; i < messages.length; i++) {
+    var cur = messages[i]
+    var prev = i > 0 ? messages[i - 1] : null
+    var next = i + 1 < messages.length ? messages[i + 1] : null
+    var curDate = cur.ts ? new Date(cur.ts * 1000) : null
+    var prevDate = prev && prev.ts ? new Date(prev.ts * 1000) : null
+    var nextDate = next && next.ts ? new Date(next.ts * 1000) : null
+
+    var showDay = !!curDate && (!prevDate || !isSameCalendarDay(curDate, prevDate))
+    var groupedWithPrev = !!prev && !showDay
+      && prev.out === cur.out
+      && Math.abs((cur.ts || 0) - (prev.ts || 0)) <= GROUP_WINDOW_SECS
+    var groupedWithNext = !!next && !!curDate && !!nextDate
+      && isSameCalendarDay(curDate, nextDate)
+      && next.out === cur.out
+      && Math.abs((next.ts || 0) - (cur.ts || 0)) <= GROUP_WINDOW_SECS
+    var showMeta = cur.status === "failed" || cur.status === "sending" || !groupedWithNext
+
+    out.push({
+      id: cur.id,
+      out: cur.out,
+      text: cur.text,
+      ts: cur.ts,
+      status: cur.status,
+      showDay: showDay,
+      dayLabel: showDay ? dayLabel(cur.ts, loc) : "",
+      groupedWithPrev: groupedWithPrev,
+      showMeta: showMeta
+    })
+  }
+  return out
+}
+
+function filterConversations(list, query) {
+  if (!list) return []
+  var q = String(query || "").trim().toLowerCase()
+  if (q === "") return list
+  return list.filter(function(c) {
+    if ((c.name || "").toLowerCase().indexOf(q) >= 0) return true
+    if ((c.nickname || "").toLowerCase().indexOf(q) >= 0) return true
+    if ((c.nip05 || "").toLowerCase().indexOf(q) >= 0) return true
+    if ((c.peer || "").toLowerCase().indexOf(q) >= 0) return true
+    if (c.last && (c.last.text || "").toLowerCase().indexOf(q) >= 0) return true
+    return false
+  })
 }
 
 // Apply an incremental "update" from omessaged to the last snapshot: replace

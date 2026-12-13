@@ -1,11 +1,12 @@
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Omessage bar widget: a chat glyph with the unread count. Left click opens
-// the chat panel, middle click opens a new chat, right click marks the open
-// conversation read. The panel (Panel.qml) owns the helper connection.
+// the chat panel, middle click opens a new chat, right click marks all
+// conversations read. The panel (Panel.qml) owns the helper connection.
 BarWidget {
   id: root
   moduleName: "io.github.omarchy-omessage.omessage"
@@ -50,13 +51,19 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.unread > 0 ? "󰍡 " + root.unread : (root.requests > 0 ? "󰍡 •" : "󰍡")
+    text: root.unread > 0
+      ? "󰍡 " + Commons.I18n.formatNumber(root.unread)
+      : (root.requests > 0 ? "󰍡 •" : "󰍡")
     active: root.unread > 0 || root.requests > 0
     dimmed: !root.online
     tooltipText: !root.online ? "Omessage (helper not running)"
-      : "Omessage" + (root.unread > 0 ? ": " + root.unread + " unread" : "")
-        + (root.requests > 0 ? (root.unread > 0 ? ", " : ": ") + root.requests
-          + (root.requests === 1 ? " message request" : " message requests") : "")
+      : "Omessage"
+        + (root.unread > 0 ? ": " + Commons.I18n.formatNumber(root.unread) + " unread" : "")
+        + (root.requests > 0
+          ? (root.unread > 0 ? ", " : ": ")
+            + Commons.I18n.formatNumber(root.requests)
+            + (root.requests === 1 ? " message request" : " message requests")
+          : "")
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.LeftButton) root.toggle()
       else if (buttonCode === Qt.MiddleButton && panelLoader.item) panelLoader.item.newChat()
