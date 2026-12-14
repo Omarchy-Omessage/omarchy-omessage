@@ -16,7 +16,8 @@ use tokio::sync::broadcast;
 
 use crate::config::Config;
 use crate::store::{NewMessage, Store};
-use crate::{identity, paths};
+use crate::wallet::{NwcWallet, WalletState};
+use crate::{identity, paths, wallet};
 
 const SNAPSHOT_MESSAGES: usize = 200;
 /// Largest message we send or store, in bytes. Relays commonly cap whole
@@ -69,6 +70,9 @@ pub struct App {
     /// Hex pubkey of the conversation currently focused in an open panel, so
     /// desktop notifications stay quiet while actively chatting in that thread.
     focused_peer: Mutex<Option<String>>,
+    /// Optional NWC (NIP-47) wallet running on its own isolated relay pool.
+    wallet: tokio::sync::Mutex<Option<NwcWallet>>,
+    wallet_state: Mutex<WalletState>,
     cfg: Config,
     changed: broadcast::Sender<Change>,
     started: Timestamp,
@@ -109,6 +113,7 @@ pub async fn run() -> anyhow::Result<()> {
     }
 
     let (changed, _) = broadcast::channel(64);
+    let max_send = cfg.wallet_max_send_sats;
     let app = Arc::new(App {
         keys,
         me,
@@ -116,6 +121,8 @@ pub async fn run() -> anyhow::Result<()> {
         lookup,
         store: Mutex::new(store),
         focused_peer: Mutex::new(None),
+        wallet: tokio::sync::Mutex::new(None),
+        wallet_state: Mutex::new(WalletState::unconfigured(max_send)),
         cfg,
         changed,
         started: Timestamp::now(),
@@ -153,6 +160,10 @@ pub async fn run() -> anyhow::Result<()> {
     }
     {
         let app = app.clone();
+        tokio::spawn(async move { app.init_wallet().await });
+    }
+    {
+        let app = app.clone();
         tokio::spawn(app.housekeeping());
     }
 
@@ -170,6 +181,9 @@ pub async fn run() -> anyhow::Result<()> {
         }
     }
     let _ = std::fs::remove_file(&sock);
+    if let Some(w) = app.wallet.lock().await.take() {
+        w.shutdown().await;
+    }
     tokio::join!(app.client.shutdown(), app.lookup.shutdown());
     Ok(())
 }
@@ -286,6 +300,7 @@ impl App {
         if tick.is_multiple_of(12) {
             let _ = self.db().kv_set("last_seen", &Timestamp::now().as_secs().to_string());
             self.fetch_profiles().await;
+            self.refresh_wallet_if_connected().await;
         }
         if tick.is_multiple_of(720) {
             let _ = self.db().prune_seen(SEEN_WRAP_MAX_AGE_SECS);
@@ -375,7 +390,13 @@ impl App {
                     .or(meta.name)
                     .unwrap_or_default();
                 let name = clean_name(&name);
-                let _ = st.set_profile_name(&ev.pubkey.to_hex(), &name);
+                let lud16 = meta
+                    .lud16
+                    .as_deref()
+                    .and_then(wallet::validate_lud16)
+                    .map(|(n, d)| format!("{n}@{d}"))
+                    .unwrap_or_default();
+                let _ = st.set_profile_info(&ev.pubkey.to_hex(), &name, &lud16);
                 found.insert(ev.pubkey);
             }
         }
@@ -703,6 +724,11 @@ impl App {
             .collect();
         let connected = relays.iter().filter(|(_, s)| *s == RelayStatus::Connected).count();
         let st = self.db();
+        let wallet_json = self
+            .wallet_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_json();
         json!({
             "type": kind,
             "version": env!("CARGO_PKG_VERSION"),
@@ -712,10 +738,219 @@ impl App {
             "inboxRelays": self.cfg.inbox_relays,
             "unread": st.unread_total().unwrap_or(0),
             "requests": st.request_count().unwrap_or(0),
+            "wallet": wallet_json,
         })
     }
 
-    async fn dispatch(&self, req: &Value) -> Value {
+    fn set_wallet_state(&self, next: WalletState) {
+        *self.wallet_state.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    async fn init_wallet(&self) {
+        let Ok(Some(uri)) = wallet::load_uri() else {
+            return;
+        };
+        let lud16 = wallet::parse_and_validate_uri(&uri)
+            .ok()
+            .and_then(|(u, _)| u.lud16)
+            .unwrap_or_default();
+        match NwcWallet::connect(&uri).await {
+            Ok(w) => {
+                let state = w.refresh(self.cfg.wallet_max_send_sats).await;
+                let mut guard = self.wallet.lock().await;
+                if let Some(old) = guard.replace(w) {
+                    old.shutdown().await;
+                }
+                drop(guard);
+                self.set_wallet_state(state);
+                self.notify_changed();
+            }
+            Err(e) => {
+                eprintln!("omessaged: wallet connect failed: {e}");
+                self.set_wallet_state(WalletState::disconnected(
+                    self.cfg.wallet_max_send_sats,
+                    lud16,
+                    e.to_string(),
+                ));
+                self.notify_changed();
+            }
+        }
+    }
+
+    async fn refresh_wallet_if_connected(&self) {
+        let has_client = self.wallet.lock().await.is_some();
+        if !has_client {
+            if paths::wallet_path().exists() {
+                self.init_wallet().await;
+            }
+            return;
+        }
+        let guard = self.wallet.lock().await;
+        if let Some(w) = guard.as_ref() {
+            let next = w.refresh(self.cfg.wallet_max_send_sats).await;
+            drop(guard);
+            let changed = {
+                let cur = self.wallet_state.lock().unwrap_or_else(|e| e.into_inner());
+                cur.balance_sats != next.balance_sats
+                    || cur.connected != next.connected
+                    || cur.transactions.len() != next.transactions.len()
+                    || cur.transactions.first().map(|t| &t.payment_hash)
+                        != next.transactions.first().map(|t| &t.payment_hash)
+            };
+            self.set_wallet_state(next);
+            if changed {
+                self.notify_changed();
+            }
+        }
+    }
+
+    async fn wallet_connect(&self, raw_uri: &str) -> anyhow::Result<Value> {
+        let w = NwcWallet::connect(raw_uri).await?;
+        let state = w.refresh(self.cfg.wallet_max_send_sats).await;
+        if !state.connected {
+            let err = if state.error.is_empty() {
+                "could not reach NWC wallet".to_string()
+            } else {
+                state.error
+            };
+            w.shutdown().await;
+            anyhow::bail!("{err}");
+        }
+        wallet::save_uri(raw_uri)?;
+        let mut guard = self.wallet.lock().await;
+        if let Some(old) = guard.replace(w) {
+            old.shutdown().await;
+        }
+        drop(guard);
+        let json_state = state.to_json();
+        self.set_wallet_state(state);
+        self.notify_changed();
+        Ok(json!({"ok": true, "wallet": json_state}))
+    }
+
+    async fn wallet_disconnect(&self) -> anyhow::Result<Value> {
+        if let Some(old) = self.wallet.lock().await.take() {
+            old.shutdown().await;
+        }
+        wallet::remove_uri()?;
+        self.set_wallet_state(WalletState::unconfigured(self.cfg.wallet_max_send_sats));
+        self.notify_changed();
+        Ok(json!({"ok": true}))
+    }
+
+    async fn wallet_refresh(&self) -> anyhow::Result<Value> {
+        let has_client = self.wallet.lock().await.is_some();
+        if !has_client {
+            self.init_wallet().await;
+        } else {
+            let guard = self.wallet.lock().await;
+            if let Some(w) = guard.as_ref() {
+                let next = w.refresh(self.cfg.wallet_max_send_sats).await;
+                drop(guard);
+                self.set_wallet_state(next);
+                self.notify_changed();
+            }
+        }
+        let state = self
+            .wallet_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_json();
+        Ok(json!({"ok": true, "wallet": state}))
+    }
+
+    async fn wallet_pay(
+        self: &Arc<Self>,
+        target: &str,
+        amount_sats: Option<u64>,
+        comment: Option<&str>,
+        notify_peer: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let target = target.trim();
+        if target.is_empty() {
+            anyhow::bail!("enter a Lightning invoice (lnbc…) or address (name@domain)");
+        }
+        let max_send = self.cfg.wallet_max_send_sats;
+
+        // Resolve LNURL-pay outside the wallet lock.
+        let (invoice, invoice_amount_override) = if wallet::is_bolt11_invoice(target) {
+            (target.to_string(), amount_sats)
+        } else if wallet::validate_lud16(target).is_some() {
+            let sats = amount_sats.ok_or_else(|| anyhow::anyhow!("enter an amount in sats"))?;
+            wallet::enforce_send_cap(sats, max_send)?;
+            let inv = wallet::resolve_lud16_invoice(target, sats, comment).await?;
+            (inv, None)
+        } else {
+            anyhow::bail!("enter a Lightning invoice (lnbc…) or address (name@domain)");
+        };
+
+        let outcome = {
+            let guard = self.wallet.lock().await;
+            let Some(w) = guard.as_ref() else {
+                anyhow::bail!("no NWC wallet connected");
+            };
+            w.pay_invoice(&invoice, invoice_amount_override, max_send).await?
+        };
+
+        // Return the settled payment immediately so a slow balance refresh or
+        // DM relay can never cause the RPC client to time out and risk a retry.
+        {
+            let app = Arc::clone(self);
+            tokio::spawn(async move { app.refresh_wallet_if_connected().await });
+        }
+        if let Some(peer) = notify_peer.map(str::trim).filter(|p| !p.is_empty()) {
+            let note = comment.map(str::trim).filter(|c| !c.is_empty());
+            let dm = match note {
+                Some(n) => format!("⚡ Sent {} sats · {n}", outcome.amount_sats),
+                None => format!("⚡ Sent {} sats", outcome.amount_sats),
+            };
+            let peer = peer.to_string();
+            let app = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = app.send(&peer, &dm).await;
+            });
+        }
+
+        Ok(json!({
+            "ok": true,
+            "amountSats": outcome.amount_sats,
+            "feeSats": outcome.fee_sats,
+            "preimage": outcome.preimage,
+        }))
+    }
+
+    async fn wallet_invoice(
+        &self,
+        amount_sats: u64,
+        description: Option<&str>,
+        send_to_peer: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let outcome = {
+            let guard = self.wallet.lock().await;
+            let Some(w) = guard.as_ref() else {
+                anyhow::bail!("no NWC wallet connected");
+            };
+            w.make_invoice(amount_sats, description).await?
+        };
+
+        if let Some(peer) = send_to_peer.map(str::trim).filter(|p| !p.is_empty()) {
+            let note = description.map(str::trim).filter(|c| !c.is_empty());
+            let dm = match note {
+                Some(n) => format!("⚡ Payment request: {} sats · {n}\n{}", outcome.amount_sats, outcome.invoice),
+                None => format!("⚡ Payment request: {} sats\n{}", outcome.amount_sats, outcome.invoice),
+            };
+            let _ = self.send(peer, &dm).await;
+        }
+
+        Ok(json!({
+            "ok": true,
+            "invoice": outcome.invoice,
+            "paymentHash": outcome.payment_hash,
+            "amountSats": outcome.amount_sats,
+        }))
+    }
+
+    async fn dispatch(self: &Arc<Self>, req: &Value) -> Value {
         let cmd = req["cmd"].as_str().unwrap_or("");
         let s = |k: &str| req[k].as_str().unwrap_or("").to_string();
         let res: anyhow::Result<Value> = async {
@@ -796,6 +1031,21 @@ impl App {
                     self.db().delete_conversation(&pk.to_hex())?;
                     self.notify_peer(&pk);
                     Ok(json!({"ok": true}))
+                }
+                "wallet_connect" => self.wallet_connect(&s("uri")).await,
+                "wallet_disconnect" => self.wallet_disconnect().await,
+                "wallet_refresh" => self.wallet_refresh().await,
+                "wallet_pay" => {
+                    let amount = req["amountSats"].as_u64().filter(|&n| n > 0);
+                    let comment = req["comment"].as_str();
+                    let peer = req["notifyPeer"].as_str();
+                    self.wallet_pay(&s("target"), amount, comment, peer).await
+                }
+                "wallet_invoice" => {
+                    let amount = req["amountSats"].as_u64().unwrap_or(0);
+                    let desc = req["description"].as_str();
+                    let peer = req["sendToPeer"].as_str();
+                    self.wallet_invoice(amount, desc, peer).await
                 }
                 other => anyhow::bail!("unknown command '{other}'"),
             }

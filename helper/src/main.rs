@@ -21,12 +21,16 @@
 //!   omessaged export-key [--out PATH]   write the secret key (nsec) to a new 0600 file
 //!   omessaged export-key --stdout       print the nsec (explicit opt-in)
 //!   omessaged import-key                read an nsec from stdin (no existing identity)
+//!   omessaged wallet-connect            connect a NIP-47 NWC wallet (URI on stdin)
+//!   omessaged wallet-disconnect         disconnect and remove the saved NWC URI
+//!   omessaged wallet-balance            refresh and print NWC wallet status
 
 mod config;
 mod daemon;
 mod identity;
 mod paths;
 mod store;
+mod wallet;
 
 use std::io::Write;
 use std::time::Duration;
@@ -99,6 +103,12 @@ async fn run(cmd: &str, rest: &[String]) -> anyhow::Result<i32> {
             request(json!({"cmd": cmd, "who": who})).await
         }
         "read-all" => request(json!({"cmd": "read_all"})).await,
+        "wallet-connect" => {
+            let uri = read_stdin(MAX_STDIN_BYTES, true).await?;
+            request(json!({"cmd": "wallet_connect", "uri": uri.trim()})).await
+        }
+        "wallet-disconnect" => request(json!({"cmd": "wallet_disconnect"})).await,
+        "wallet-balance" => request(json!({"cmd": "wallet_refresh"})).await,
         "id" => {
             let keys =
                 identity::load().map_err(|_| anyhow::anyhow!("no identity yet; start the omessaged service once"))?;
@@ -186,7 +196,7 @@ async fn request(req: Value) -> anyhow::Result<i32> {
     let (r, mut w) = stream.into_split();
     w.write_all(format!("{req}\n").as_bytes()).await?;
     let mut lines = BufReader::new(r).lines();
-    let line = tokio::time::timeout(Duration::from_secs(45), lines.next_line())
+    let line = tokio::time::timeout(Duration::from_secs(65), lines.next_line())
         .await
         .map_err(|_| anyhow::anyhow!("timed out waiting for omessaged"))??
         .unwrap_or_default();

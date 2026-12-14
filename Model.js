@@ -85,6 +85,47 @@ function statusLabel(status) {
   return "sent"
 }
 
+function formatSats(n) {
+  var v = Math.max(0, Math.floor(Number(n) || 0))
+  return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+}
+
+function isBolt11(s) {
+  var t = String(s || "").trim().toLowerCase().replace(/^lightning:/, "")
+  return /^(lnbcrt|lntbs|lnbc|lntb)[0-9a-z]{16,}$/.test(t)
+}
+
+function extractInvoice(text) {
+  var m = String(text || "").match(/(?:lightning:)?((?:lnbcrt|lntbs|lnbc|lntb)[0-9a-z]{16,})/i)
+  return m ? m[1].toLowerCase() : ""
+}
+
+function bolt11AmountSats(invoice) {
+  var inv = String(invoice || "").trim().toLowerCase().replace(/^lightning:/, "")
+  var sep = inv.lastIndexOf("1")
+  if (sep < 4) return 0
+  var hrp = inv.slice(0, sep)
+  var rest = hrp.replace(/^(lnbcrt|lntbs|lnbc|lntb)/, "")
+  if (rest === hrp || rest.length === 0) return 0
+  var last = rest.charAt(rest.length - 1)
+  var mult = /[a-z]/.test(last) ? last : ""
+  var digits = mult ? rest.slice(0, -1) : rest
+  if (!/^[0-9]+$/.test(digits)) return 0
+  var n = Number(digits)
+  if (!isFinite(n) || n <= 0) return 0
+  var msats = 0
+  if (mult === "") msats = n * 100000000000
+  else if (mult === "m") msats = n * 100000000
+  else if (mult === "u") msats = n * 100000
+  else if (mult === "n") msats = n * 100
+  else if (mult === "p") {
+    if (n % 10 !== 0) return 0
+    msats = n / 10
+  } else return 0
+  var sats = Math.floor(msats / 1000)
+  return sats > 0 ? sats : 0
+}
+
 // Enrich a conversation's messages with day dividers and burst grouping so
 // consecutive messages from the same sender within 3 minutes cluster cleanly.
 function buildThreadItems(messages, loc) {

@@ -7,6 +7,7 @@ use crate::paths;
 pub const DEFAULT_RELAYS: &[&str] = &["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"];
 pub const DEFAULT_INBOX_RELAYS: &[&str] = &["wss://relay.damus.io", "wss://nos.lol"];
 pub const DEFAULT_DISCOVERY_RELAYS: &[&str] = &["wss://purplepag.es", "wss://relay.nos.social"];
+pub const DEFAULT_WALLET_MAX_SEND_SATS: u64 = 100_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -21,6 +22,9 @@ pub struct Config {
     pub discovery_relays: Vec<String>,
     /// Desktop notifications for incoming messages.
     pub notifications: bool,
+    /// Local safety cap per outgoing Lightning payment, in sats (0 = rely only
+    /// on the connected NWC wallet's budget).
+    pub wallet_max_send_sats: u64,
 }
 
 impl Default for Config {
@@ -30,6 +34,7 @@ impl Default for Config {
             inbox_relays: DEFAULT_INBOX_RELAYS.iter().map(|s| s.to_string()).collect(),
             discovery_relays: DEFAULT_DISCOVERY_RELAYS.iter().map(|s| s.to_string()).collect(),
             notifications: true,
+            wallet_max_send_sats: DEFAULT_WALLET_MAX_SEND_SATS,
         }
     }
 }

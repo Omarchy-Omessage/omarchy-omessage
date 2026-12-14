@@ -41,10 +41,27 @@ Panel {
   readonly property int unread: snap ? (snap.unread || 0) : 0
   readonly property int relaysConnected: snap ? (snap.connected || 0) : 0
   readonly property int relaysTotal: relaysList.length
+  readonly property var wallet: snap && snap.wallet ? snap.wallet : null
+  readonly property bool walletConfigured: !!(wallet && wallet.configured)
+  readonly property bool walletConnected: !!(wallet && wallet.connected)
+  readonly property real walletBalance: wallet && wallet.balanceSats !== null && wallet.balanceSats !== undefined ? Number(wallet.balanceSats) : -1
+  readonly property real walletMaxSend: wallet && wallet.maxSendSats ? Number(wallet.maxSendSats) : 0
+  readonly property string walletAlias: wallet && wallet.alias ? String(wallet.alias) : ""
+  readonly property string walletLud16: wallet && wallet.lud16 ? String(wallet.lud16) : ""
+  readonly property string walletError: wallet && wallet.error ? String(wallet.error) : ""
+  readonly property var walletTxs: wallet && wallet.transactions ? wallet.transactions : []
 
   // ---- view state
   property string selectedPeer: ""
-  property string mode: "chat"          // chat | new | relays
+  property string mode: "chat"          // chat | new | relays | wallet
+  property string walletTab: "send"     // send | receive | history
+  property bool hideBalance: false
+  property bool walletBusy: false
+  property bool confirmDisconnectWallet: false
+  property string confirmPayKey: ""
+  property string generatedInvoice: ""
+  property bool chatPayOpen: false
+  property string chatPayMode: "pay"    // pay | request
   property string searchQuery: ""
   property string statusText: ""
   property bool statusError: false
@@ -87,7 +104,10 @@ Panel {
     root.confirmBackup = false
     root.confirmBlock = false
     root.confirmDelete = false
+    root.confirmDisconnectWallet = false
+    root.confirmPayKey = ""
     root.renaming = false
+    root.chatPayOpen = false
   }
 
   function open() {
@@ -117,13 +137,18 @@ Panel {
   onModeChanged: {
     root.confirmBlock = false
     root.confirmDelete = false
+    root.confirmDisconnectWallet = false
+    root.confirmPayKey = ""
     root.renaming = false
+    root.chatPayOpen = false
     syncFocus()
   }
   onSelectedPeerChanged: {
     root.confirmBlock = false
     root.confirmDelete = false
+    root.confirmPayKey = ""
     root.renaming = false
+    root.chatPayOpen = false
     syncComposeDraft()
     syncFocus()
   }
@@ -245,6 +270,8 @@ Panel {
       root.confirmBackup = false
       root.confirmBlock = false
       root.confirmDelete = false
+      root.confirmDisconnectWallet = false
+      root.confirmPayKey = ""
     }
   }
 
@@ -502,6 +529,137 @@ Panel {
     Qt.callLater(root.focusDefault)
   }
 
+  function toggleWallet() {
+    root.mode = root.mode === "wallet" ? "chat" : "wallet"
+    if (root.mode === "wallet" && root.walletConfigured && !root.walletBusy)
+      root.refreshWallet()
+    Qt.callLater(root.focusDefault)
+  }
+
+  function connectWallet(rawUri) {
+    var uri = String(rawUri || "").trim()
+    if (uri === "") { flash("Paste your nostr+walletconnect:// URI first", true); return }
+    root.walletBusy = true
+    flash("Connecting to NWC wallet…", false)
+    call({ cmd: "wallet_connect", uri: uri }, function(result) {
+      root.walletBusy = false
+      if (result.ok) {
+        var c = panel.loadedContent
+        if (c && c.nwcUriField) c.nwcUriField.text = ""
+        flash("Lightning wallet connected.", false)
+      }
+    })
+  }
+
+  function disconnectWallet() {
+    if (!root.confirmDisconnectWallet) {
+      root.confirmDisconnectWallet = true
+      flash("Click Disconnect again to remove your NWC wallet connection.", false)
+      return
+    }
+    root.confirmDisconnectWallet = false
+    root.walletBusy = true
+    call({ cmd: "wallet_disconnect" }, function(result) {
+      root.walletBusy = false
+      if (result.ok) {
+        root.generatedInvoice = ""
+        root.chatPayOpen = false
+        flash("Wallet disconnected.", false)
+      }
+    })
+  }
+
+  function refreshWallet() {
+    if (!root.online) return
+    root.walletBusy = true
+    call({ cmd: "wallet_refresh" }, function() {
+      root.walletBusy = false
+    })
+  }
+
+  function payWallet(rawTarget, rawAmount, rawComment, notifyPeer, onSuccess) {
+    var target = String(rawTarget || "").trim()
+    if (target === "") { flash("Enter a Lightning invoice (lnbc…) or address (name@domain)", true); return }
+    var isInv = Model.isBolt11(target)
+    var invSats = isInv ? Model.bolt11AmountSats(target) : 0
+    var typedSats = parseInt(String(rawAmount || "").replace(/[^0-9]/g, ""), 10)
+    if (isNaN(typedSats)) typedSats = 0
+    var effectiveSats = isInv && invSats > 0 ? invSats : typedSats
+    if (effectiveSats <= 0) {
+      flash("Enter an amount in sats", true)
+      return
+    }
+    if (root.walletMaxSend > 0 && effectiveSats > root.walletMaxSend) {
+      flash("Amount exceeds local limit (" + Model.formatSats(root.walletMaxSend) + " sats in config.json)", true)
+      return
+    }
+    var payKey = target + "|" + effectiveSats + "|" + (notifyPeer || "")
+    if (root.confirmPayKey !== payKey) {
+      root.confirmPayKey = payKey
+      var label = isInv ? "invoice" : target
+      flash("Click Confirm to pay " + Model.formatSats(effectiveSats) + " sats to " + label, false)
+      return
+    }
+    root.confirmPayKey = ""
+    root.walletBusy = true
+    flash("Paying " + Model.formatSats(effectiveSats) + " sats…", false)
+    var req = { cmd: "wallet_pay", target: target }
+    if (!isInv || invSats === 0) req.amountSats = effectiveSats
+    var comment = String(rawComment || "").trim()
+    if (comment !== "") req.comment = comment
+    if (notifyPeer) req.notifyPeer = notifyPeer
+    call(req, function(result) {
+      root.walletBusy = false
+      if (result.ok) {
+        var feeMsg = result.feeSats > 0 ? " (fee " + Model.formatSats(result.feeSats) + " sats)" : ""
+        flash("⚡ Paid " + Model.formatSats(result.amountSats || effectiveSats) + " sats" + feeMsg, false)
+        if (onSuccess) onSuccess()
+      }
+    })
+  }
+
+  function createInvoice(rawAmount, rawDesc, sendToPeer, onSuccess) {
+    var sats = parseInt(String(rawAmount || "").replace(/[^0-9]/g, ""), 10)
+    if (isNaN(sats) || sats <= 0) { flash("Enter an amount in sats", true); return }
+    root.walletBusy = true
+    flash("Creating invoice…", false)
+    var req = { cmd: "wallet_invoice", amountSats: sats }
+    var desc = String(rawDesc || "").trim()
+    if (desc !== "") req.description = desc
+    if (sendToPeer) req.sendToPeer = sendToPeer
+    call(req, function(result) {
+      root.walletBusy = false
+      if (result.ok) {
+        if (sendToPeer) {
+          root.chatPayOpen = false
+          flash("⚡ Payment request sent (" + Model.formatSats(sats) + " sats).", false)
+        } else {
+          root.generatedInvoice = result.invoice || ""
+          flash("Invoice ready (" + Model.formatSats(sats) + " sats).", false)
+        }
+        if (onSuccess) onSuccess()
+      }
+    })
+  }
+
+  function openChatPay(payMode) {
+    if (!root.walletConnected || !root.selected || root.selectedIsRequest) return
+    if (root.chatPayOpen && root.chatPayMode === payMode) {
+      root.chatPayOpen = false
+      return
+    }
+    root.chatPayMode = payMode
+    root.chatPayOpen = true
+    root.confirmPayKey = ""
+    var c = panel.loadedContent
+    if (c && c.chatPayTargetField && payMode === "pay") {
+      c.chatPayTargetField.text = root.selected.lud16 || ""
+    }
+    if (c && c.chatPayAmountField) {
+      c.chatPayAmountField.forceActiveFocus()
+    }
+  }
+
   function startChat(who, name) {
     var target = String(who || "").trim()
     if (target === "") return
@@ -571,12 +729,21 @@ Panel {
       property alias nameField: nameField
       property alias searchField: searchField
       property alias renameField: renameField
+      property alias nwcUriField: nwcUriField
+      property alias chatPayTargetField: chatPayTargetField
+      property alias chatPayAmountField: chatPayAmountField
       anchors.fill: parent
       implicitHeight: Style.space(480)
       blocked: composeField.activeFocus || newField.activeFocus || nameField.activeFocus
         || searchField.activeFocus || renameField.activeFocus
+        || nwcUriField.activeFocus || walletTargetField.activeFocus
+        || walletAmountField.activeFocus || walletNoteField.activeFocus
+        || receiveAmountField.activeFocus || receiveNoteField.activeFocus
+        || chatPayTargetField.activeFocus || chatPayAmountField.activeFocus
+        || chatPayNoteField.activeFocus
       onCloseRequested: {
-        if (root.mode !== "chat") root.mode = "chat"
+        if (root.chatPayOpen) root.chatPayOpen = false
+        else if (root.mode !== "chat") root.mode = "chat"
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
@@ -588,6 +755,7 @@ Panel {
         else if (t === "/") root.focusSearch()
         else if (t === "c" || t === "C") root.copyNpub()
         else if (t === "r" || t === "R") root.toggleRelays()
+        else if (t === "w" || t === "W") root.toggleWallet()
       }
 
       Component.onCompleted: Qt.callLater(root.syncComposeDraft)
@@ -595,6 +763,7 @@ Panel {
       function fieldKeys(event) {
         if (event.key === Qt.Key_Escape) {
           if (root.renaming) root.renaming = false
+          else if (root.chatPayOpen) root.chatPayOpen = false
           else if (root.mode !== "chat") root.mode = "chat"
           keys.forceActiveFocus()
           event.accepted = true
@@ -646,6 +815,22 @@ Panel {
               fontSize: Style.font.bodySmall
               tooltipText: "Helper is v" + root.helperVersion + ", plugin is v" + root.pluginVersion
               onClicked: root.installHelper()
+            }
+
+            Button {
+              id: walletButton
+              visible: root.online
+              text: root.walletConnected
+                ? (root.hideBalance ? "⚡ ••••" : "⚡ " + Model.formatSats(root.walletBalance))
+                : (root.walletConfigured ? "⚡ offline" : "⚡")
+              foreground: root.walletConnected ? root.accent : (root.walletConfigured ? Commons.Color.urgent : root.fg)
+              selected: root.mode === "wallet"
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              tooltipText: root.walletConnected
+                ? "Lightning wallet: " + Model.formatSats(root.walletBalance) + " sats (w)"
+                : "Connect Lightning wallet via NWC (w)"
+              onClicked: root.toggleWallet()
             }
 
             Button {
@@ -991,6 +1176,439 @@ Panel {
               }
             }
 
+            // Lightning Wallet view (NIP-47 NWC)
+            Column {
+              anchors.fill: parent
+              spacing: Style.space(8)
+              visible: root.mode === "wallet"
+
+              Item {
+                width: parent.width
+                height: Math.max(walletHeading.implicitHeight, walletHeaderBtns.implicitHeight)
+
+                Row {
+                  id: walletHeading
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(8)
+
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.walletConnected
+                      ? ("⚡ " + (root.hideBalance ? "•••• sats" : Model.formatSats(root.walletBalance) + " sats"))
+                      : "⚡ Lightning Wallet"
+                    textFormat: Text.PlainText
+                    color: root.fg
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.subtitle
+                    font.bold: true
+                  }
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: root.walletConnected && root.walletAlias !== ""
+                    text: root.walletAlias
+                    textFormat: Text.PlainText
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+
+                Row {
+                  id: walletHeaderBtns
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(4)
+
+                  Button {
+                    visible: root.walletConnected
+                    text: root.hideBalance ? "Show" : "Hide"
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.caption
+                    onClicked: root.hideBalance = !root.hideBalance
+                  }
+                  Button {
+                    visible: root.walletConfigured
+                    iconText: "󰑐"
+                    fontFamily: root.fontFamily
+                    horizontalPadding: Style.space(6)
+                    tooltipText: "Refresh balance & transactions"
+                    onClicked: root.refreshWallet()
+                  }
+                  Button {
+                    visible: root.walletConfigured
+                    iconText: "󰅖"
+                    active: root.confirmDisconnectWallet
+                    foreground: root.confirmDisconnectWallet ? Commons.Color.urgent : root.fg
+                    fontFamily: root.fontFamily
+                    horizontalPadding: Style.space(6)
+                    tooltipText: root.confirmDisconnectWallet ? "Click again to disconnect wallet" : "Disconnect NWC wallet"
+                    onClicked: root.disconnectWallet()
+                  }
+                  Button {
+                    text: "Back"
+                    fontFamily: root.fontFamily
+                    onClicked: { root.mode = "chat"; keys.forceActiveFocus() }
+                  }
+                }
+              }
+
+              // Unconfigured setup form
+              Column {
+                width: parent.width
+                spacing: Style.space(10)
+                visible: !root.walletConfigured
+
+                Text {
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: "Connect a Bitcoin Lightning wallet with Nostr Wallet Connect (NIP-47). Works with Alby Hub, Primal, Zeus, CoinoS and more. Omessage never holds your seed and enforces a local per-send limit."
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+                Row {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  TextField {
+                    id: nwcUriField
+                    width: parent.width - nwcRevealBtn.implicitWidth - parent.spacing
+                    password: true
+                    revealed: nwcRevealBtn.active
+                    placeholderText: "nostr+walletconnect://…"
+                    foreground: root.fg
+                    font.family: root.fontFamily
+                    Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                    onAccepted: root.connectWallet(nwcUriField.text)
+                  }
+                  Button {
+                    id: nwcRevealBtn
+                    iconText: active ? "󰈉" : "󰈈"
+                    fontFamily: root.fontFamily
+                    horizontalPadding: Style.space(8)
+                    tooltipText: active ? "Hide URI" : "Show URI"
+                    onClicked: active = !active
+                  }
+                }
+                Row {
+                  spacing: Style.space(8)
+                  Button {
+                    text: root.walletBusy ? "Connecting…" : "Connect wallet"
+                    iconText: "⚡"
+                    bordered: true
+                    fontFamily: root.fontFamily
+                    onClicked: if (!root.walletBusy) root.connectWallet(nwcUriField.text)
+                  }
+                }
+              }
+
+              // Connected / configured wallet area
+              Column {
+                width: parent.width
+                height: parent.height - walletHeading.implicitHeight - Style.space(16)
+                spacing: Style.space(8)
+                visible: root.walletConfigured
+
+                Text {
+                  width: parent.width
+                  visible: !root.walletConnected && root.walletError !== ""
+                  wrapMode: Text.WordWrap
+                  text: "Wallet offline: " + root.walletError
+                  textFormat: Text.PlainText
+                  color: Commons.Color.urgent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+
+                Item {
+                  width: parent.width
+                  height: Math.max(walletTabsRow.implicitHeight, walletLud16Btn.implicitHeight)
+
+                  Row {
+                    id: walletTabsRow
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(6)
+
+                    Button {
+                      text: "Send"
+                      selected: root.walletTab === "send"
+                      bordered: true
+                      fontFamily: root.fontFamily
+                      fontSize: Style.font.bodySmall
+                      onClicked: root.walletTab = "send"
+                    }
+                    Button {
+                      text: "Receive"
+                      selected: root.walletTab === "receive"
+                      bordered: true
+                      fontFamily: root.fontFamily
+                      fontSize: Style.font.bodySmall
+                      onClicked: root.walletTab = "receive"
+                    }
+                    Button {
+                      text: "History"
+                      selected: root.walletTab === "history"
+                      bordered: true
+                      fontFamily: root.fontFamily
+                      fontSize: Style.font.bodySmall
+                      onClicked: root.walletTab = "history"
+                    }
+                  }
+
+                  Button {
+                    id: walletLud16Btn
+                    visible: root.walletLud16 !== ""
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.walletLud16
+                    iconText: "󰆏"
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.caption
+                    tooltipText: "Copy your Lightning address"
+                    onClicked: root.copyToClipboard(root.walletLud16, "Copied Lightning address.")
+                  }
+                }
+
+                // Send tab
+                Column {
+                  width: parent.width
+                  spacing: Style.space(8)
+                  visible: root.walletTab === "send"
+
+                  TextField {
+                    id: walletTargetField
+                    width: parent.width
+                    placeholderText: "Lightning invoice (lnbc…) or address (name@domain)"
+                    foreground: root.fg
+                    font.family: root.fontFamily
+                    onTextChanged: root.confirmPayKey = ""
+                    Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                  }
+
+                  Row {
+                    width: parent.width
+                    spacing: Style.space(8)
+
+                    TextField {
+                      id: walletAmountField
+                      width: Style.space(160)
+                      readonly property int decodedInvSats: Model.isBolt11(walletTargetField.text) ? Model.bolt11AmountSats(walletTargetField.text) : 0
+                      placeholderText: decodedInvSats > 0 ? (Model.formatSats(decodedInvSats) + " sats") : "Amount (sats)"
+                      foreground: root.fg
+                      font.family: root.fontFamily
+                      onTextChanged: root.confirmPayKey = ""
+                      Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                    }
+
+                    TextField {
+                      id: walletNoteField
+                      width: parent.width - walletAmountField.width - parent.spacing
+                      placeholderText: "Note (optional)"
+                      foreground: root.fg
+                      font.family: root.fontFamily
+                      Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                    }
+                  }
+
+                  Row {
+                    spacing: Style.space(10)
+                    readonly property int previewSats: {
+                      var inv = Model.isBolt11(walletTargetField.text) ? Model.bolt11AmountSats(walletTargetField.text) : 0
+                      if (inv > 0) return inv
+                      var n = parseInt(String(walletAmountField.text || "").replace(/[^0-9]/g, ""), 10)
+                      return isNaN(n) ? 0 : n
+                    }
+                    readonly property bool confirming: root.confirmPayKey !== ""
+                      && root.confirmPayKey === (String(walletTargetField.text || "").trim() + "|" + previewSats + "|")
+
+                    Button {
+                      text: root.walletBusy ? "Paying…" : (parent.confirming ? "Confirm pay" : "Pay")
+                      iconText: "⚡"
+                      bordered: true
+                      active: parent.confirming
+                      fontFamily: root.fontFamily
+                      onClicked: if (!root.walletBusy) root.payWallet(
+                        walletTargetField.text,
+                        walletAmountField.text,
+                        walletNoteField.text,
+                        "",
+                        function() {
+                          walletTargetField.text = ""
+                          walletAmountField.text = ""
+                          walletNoteField.text = ""
+                        }
+                      )
+                    }
+
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      visible: root.walletMaxSend > 0
+                      text: "Limit: " + Model.formatSats(root.walletMaxSend) + " sats/send"
+                      textFormat: Text.PlainText
+                      color: root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
+
+                // Receive tab
+                Column {
+                  width: parent.width
+                  spacing: Style.space(8)
+                  visible: root.walletTab === "receive"
+
+                  Row {
+                    width: parent.width
+                    spacing: Style.space(8)
+
+                    TextField {
+                      id: receiveAmountField
+                      width: Style.space(160)
+                      placeholderText: "Amount (sats)"
+                      foreground: root.fg
+                      font.family: root.fontFamily
+                      Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                      onAccepted: root.createInvoice(receiveAmountField.text, receiveNoteField.text, "", null)
+                    }
+
+                    TextField {
+                      id: receiveNoteField
+                      width: parent.width - receiveAmountField.width - parent.spacing
+                      placeholderText: "Memo (optional)"
+                      foreground: root.fg
+                      font.family: root.fontFamily
+                      Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                      onAccepted: root.createInvoice(receiveAmountField.text, receiveNoteField.text, "", null)
+                    }
+                  }
+
+                  Row {
+                    spacing: Style.space(8)
+                    Button {
+                      text: root.walletBusy ? "Creating…" : "Create invoice"
+                      iconText: "⚡"
+                      bordered: true
+                      fontFamily: root.fontFamily
+                      onClicked: if (!root.walletBusy) root.createInvoice(receiveAmountField.text, receiveNoteField.text, "", null)
+                    }
+                    Button {
+                      visible: root.generatedInvoice !== ""
+                      text: "Copy invoice"
+                      iconText: "󰆏"
+                      bordered: true
+                      fontFamily: root.fontFamily
+                      onClicked: root.copyToClipboard(root.generatedInvoice, "Lightning invoice copied.")
+                    }
+                  }
+
+                  Rectangle {
+                    visible: root.generatedInvoice !== ""
+                    width: parent.width
+                    height: invPreviewText.implicitHeight + Style.space(14)
+                    radius: Style.cornerRadius
+                    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+
+                    Text {
+                      id: invPreviewText
+                      anchors.fill: parent
+                      anchors.margins: Style.space(7)
+                      text: root.generatedInvoice
+                      textFormat: Text.PlainText
+                      wrapMode: Text.WrapAnywhere
+                      maximumLineCount: 4
+                      elide: Text.ElideRight
+                      color: root.fg
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
+
+                // History tab
+                ListView {
+                  width: parent.width
+                  height: parent.height - Style.space(52)
+                  visible: root.walletTab === "history"
+                  clip: true
+                  spacing: Style.space(4)
+                  boundsBehavior: Flickable.StopAtBounds
+                  model: root.walletTxs
+
+                  delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool isIn: modelData.type === "incoming"
+                    width: ListView.view.width
+                    height: txRow.implicitHeight + Style.space(12)
+                    radius: Style.cornerRadius
+                    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+
+                    Item {
+                      id: txRow
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.margins: Style.space(8)
+                      implicitHeight: Math.max(txLeft.implicitHeight, txRight.implicitHeight)
+
+                      Column {
+                        id: txLeft
+                        anchors.left: parent.left
+                        anchors.right: txRight.left
+                        anchors.rightMargin: Style.space(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Style.space(2)
+
+                        Text {
+                          width: parent.width
+                          text: modelData.description !== "" ? modelData.description : (isIn ? "Received" : "Sent")
+                          textFormat: Text.PlainText
+                          elide: Text.ElideRight
+                          color: root.fg
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                        }
+                        Text {
+                          text: Model.stamp(modelData.ts, root.formatLocaleObj)
+                            + (modelData.feeSats > 0 ? " · fee " + Model.formatSats(modelData.feeSats) + " sats" : "")
+                            + (modelData.state && modelData.state !== "settled" ? " · " + modelData.state : "")
+                          textFormat: Text.PlainText
+                          color: root.dim
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                        }
+                      }
+
+                      Text {
+                        id: txRight
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: (isIn ? "+" : "-") + Model.formatSats(modelData.amountSats) + " sats"
+                        textFormat: Text.PlainText
+                        color: isIn ? root.accent : root.fg
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                      }
+                    }
+                  }
+
+                  Text {
+                    anchors.centerIn: parent
+                    visible: parent.count === 0
+                    text: "No recent Lightning transactions."
+                    textFormat: Text.PlainText
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
+              }
+            }
+
             // New chat form
             Column {
               anchors.left: parent.left
@@ -1182,7 +1800,7 @@ Panel {
                 anchors.right: parent.right
                 anchors.top: renameRow.visible ? renameRow.bottom : threadHeader.bottom
                 anchors.topMargin: Style.space(8)
-                anchors.bottom: root.selectedIsRequest ? requestBar.top : composeField.top
+                anchors.bottom: root.selectedIsRequest ? requestBar.top : (chatPayCard.visible ? chatPayCard.top : composeRow.top)
                 anchors.bottomMargin: Style.space(8)
                 clip: true
                 spacing: 0
@@ -1209,11 +1827,15 @@ Panel {
 
                 delegate: Item {
                   required property var modelData
+                  readonly property string embeddedInvoice: (!modelData.out && !root.selectedIsRequest && root.walletConnected)
+                    ? Model.extractInvoice(modelData.text) : ""
+                  readonly property int embeddedSats: embeddedInvoice !== "" ? Model.bolt11AmountSats(embeddedInvoice) : 0
+                  readonly property bool showPayAction: embeddedInvoice !== "" && embeddedSats > 0
                   readonly property real topGap: modelData.showDay
                     ? Style.space(8)
                     : (modelData.groupedWithPrev ? Style.space(2) : Style.space(6))
                   readonly property real dayHeight: modelData.showDay ? dayText.implicitHeight + Style.space(8) : 0
-                  readonly property real metaHeight: modelData.showMeta ? stamp.implicitHeight + Style.space(2) : 0
+                  readonly property real metaHeight: (modelData.showMeta || showPayAction) ? stampRow.implicitHeight + Style.space(2) : 0
                   width: thread.width
                   height: topGap + dayHeight + bubble.height + metaHeight
 
@@ -1265,27 +1887,59 @@ Panel {
                     }
                   }
 
-                  Text {
-                    id: stamp
-                    visible: modelData.showMeta
+                  Row {
+                    id: stampRow
+                    visible: modelData.showMeta || parent.showPayAction
                     anchors.top: bubble.bottom
                     anchors.topMargin: Style.space(2)
                     anchors.right: modelData.out ? parent.right : undefined
                     anchors.left: modelData.out ? undefined : parent.left
-                    text: Model.stamp(modelData.ts, root.formatLocaleObj) + (modelData.out ? "  " + Model.statusLabel(modelData.status) : "")
-                    textFormat: Text.PlainText
-                    color: modelData.status === "failed" ? Commons.Color.urgent : root.dim
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.underline: retryMouse.enabled && retryMouse.containsMouse
+                    spacing: Style.space(10)
 
-                    MouseArea {
-                      id: retryMouse
-                      anchors.fill: parent
-                      enabled: modelData.out && modelData.status === "failed"
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: root.retry(modelData.id)
+                    Text {
+                      id: stamp
+                      visible: modelData.showMeta
+                      text: Model.stamp(modelData.ts, root.formatLocaleObj) + (modelData.out ? "  " + Model.statusLabel(modelData.status) : "")
+                      textFormat: Text.PlainText
+                      color: modelData.status === "failed" ? Commons.Color.urgent : root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.underline: retryMouse.enabled && retryMouse.containsMouse
+
+                      MouseArea {
+                        id: retryMouse
+                        anchors.fill: parent
+                        enabled: modelData.out && modelData.status === "failed"
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.retry(modelData.id)
+                      }
+                    }
+
+                    Text {
+                      visible: parent.parent.showPayAction
+                      readonly property string inv: parent.parent.embeddedInvoice
+                      readonly property int sats: parent.parent.embeddedSats
+                      readonly property bool confirming: root.confirmPayKey === (inv + "|" + sats + "|" + root.selectedPeer)
+                      text: confirming
+                        ? ("⚡ Confirm pay " + Model.formatSats(sats) + " sats")
+                        : ("⚡ Pay " + Model.formatSats(sats) + " sats")
+                      textFormat: Text.PlainText
+                      color: confirming ? Commons.Color.urgent : root.accent
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                      font.underline: payInvMouse.containsMouse
+
+                      MouseArea {
+                        id: payInvMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (!root.walletBusy && root.selected) {
+                          root.payWallet(parent.inv, String(parent.sats), "", root.selected.peer, null)
+                        }
+                      }
                     }
                   }
                 }
@@ -1336,24 +1990,193 @@ Panel {
                 }
               }
 
-              TextField {
-                id: composeField
+              // Inline in-chat Lightning Pay / Request card (accepted contacts only)
+              Rectangle {
+                id: chatPayCard
+                visible: root.chatPayOpen && root.walletConnected && !!root.selected && !root.selectedIsRequest
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: composeRow.top
+                anchors.bottomMargin: Style.space(6)
+                height: chatPayCol.implicitHeight + Style.space(14)
+                radius: Style.cornerRadius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+                border.width: 1
+                border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.35)
+
+                Column {
+                  id: chatPayCol
+                  readonly property string effectiveTarget: String(chatPayTargetField.text || (root.selected ? root.selected.lud16 : "") || "").trim()
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: parent.top
+                  anchors.margins: Style.space(7)
+                  spacing: Style.space(6)
+
+                  Item {
+                    width: parent.width
+                    height: Math.max(chatPayModeRow.implicitHeight, chatPayCloseBtn.implicitHeight)
+
+                    Row {
+                      id: chatPayModeRow
+                      anchors.left: parent.left
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(6)
+
+                      Button {
+                        text: "Pay"
+                        selected: root.chatPayMode === "pay"
+                        bordered: true
+                        fontFamily: root.fontFamily
+                        fontSize: Style.font.caption
+                        onClicked: {
+                          root.chatPayMode = "pay"
+                          root.confirmPayKey = ""
+                          if (root.selected && chatPayTargetField.text === "")
+                            chatPayTargetField.text = root.selected.lud16 || ""
+                        }
+                      }
+                      Button {
+                        text: "Request"
+                        selected: root.chatPayMode === "request"
+                        bordered: true
+                        fontFamily: root.fontFamily
+                        fontSize: Style.font.caption
+                        onClicked: {
+                          root.chatPayMode = "request"
+                          root.confirmPayKey = ""
+                        }
+                      }
+                    }
+
+                    Button {
+                      id: chatPayCloseBtn
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      iconText: "󰅖"
+                      fontFamily: root.fontFamily
+                      horizontalPadding: Style.space(5)
+                      verticalPadding: Style.space(2)
+                      onClicked: { root.chatPayOpen = false; root.focusDefault() }
+                    }
+                  }
+
+                  TextField {
+                    id: chatPayTargetField
+                    visible: root.chatPayMode === "pay"
+                    width: parent.width
+                    verticalPadding: Style.space(4)
+                    placeholderText: (root.selected && root.selected.lud16) ? root.selected.lud16 : "Contact's Lightning address (name@domain) or lnbc…"
+                    foreground: root.fg
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    onTextChanged: root.confirmPayKey = ""
+                    Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                  }
+
+                  Row {
+                    width: parent.width
+                    spacing: Style.space(6)
+                    readonly property int previewSats: {
+                      var inv = (root.chatPayMode === "pay" && Model.isBolt11(chatPayCol.effectiveTarget))
+                        ? Model.bolt11AmountSats(chatPayCol.effectiveTarget) : 0
+                      if (inv > 0) return inv
+                      var n = parseInt(String(chatPayAmountField.text || "").replace(/[^0-9]/g, ""), 10)
+                      return isNaN(n) ? 0 : n
+                    }
+                    readonly property bool confirming: root.chatPayMode === "pay"
+                      && root.confirmPayKey !== ""
+                      && root.confirmPayKey === (chatPayCol.effectiveTarget + "|" + previewSats + "|" + root.selectedPeer)
+
+                    TextField {
+                      id: chatPayAmountField
+                      width: Style.space(115)
+                      verticalPadding: Style.space(4)
+                      placeholderText: "Sats"
+                      foreground: root.fg
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      onTextChanged: root.confirmPayKey = ""
+                      Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                      onAccepted: chatPaySubmitBtn.clicked()
+                    }
+                    TextField {
+                      id: chatPayNoteField
+                      width: parent.width - chatPayAmountField.width - chatPaySubmitBtn.implicitWidth - parent.spacing * 2
+                      verticalPadding: Style.space(4)
+                      placeholderText: "Note (optional)"
+                      foreground: root.fg
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                      onAccepted: chatPaySubmitBtn.clicked()
+                    }
+                    Button {
+                      id: chatPaySubmitBtn
+                      text: root.walletBusy ? "…"
+                        : (root.chatPayMode === "request" ? "Send"
+                          : (parent.confirming ? "Confirm" : "Pay"))
+                      iconText: "⚡"
+                      bordered: true
+                      active: parent.confirming
+                      fontFamily: root.fontFamily
+                      fontSize: Style.font.bodySmall
+                      onClicked: {
+                        if (root.walletBusy || !root.selected) return
+                        if (root.chatPayMode === "request") {
+                          root.createInvoice(chatPayAmountField.text, chatPayNoteField.text, root.selected.peer, function() {
+                            chatPayAmountField.text = ""
+                            chatPayNoteField.text = ""
+                          })
+                        } else {
+                          root.payWallet(chatPayCol.effectiveTarget, chatPayAmountField.text, chatPayNoteField.text, root.selected.peer, function() {
+                            chatPayAmountField.text = ""
+                            chatPayNoteField.text = ""
+                            root.chatPayOpen = false
+                          })
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              Row {
+                id: composeRow
                 visible: !!root.selected && !root.selectedIsRequest
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                placeholderText: "Message " + (root.selected ? root.selected.name : "") + "  (Enter to send)"
-                foreground: root.fg
-                font.family: root.fontFamily
-                onTextChanged: {
-                  if (!root._syncingDraft && root.selectedPeer)
-                    root.setDraft(root.selectedPeer, text)
+                spacing: Style.space(6)
+
+                TextField {
+                  id: composeField
+                  width: parent.width - (chatPayBtn.visible ? chatPayBtn.implicitWidth + parent.spacing : 0)
+                  placeholderText: "Message " + (root.selected ? root.selected.name : "") + "  (Enter to send)"
+                  foreground: root.fg
+                  font.family: root.fontFamily
+                  onTextChanged: {
+                    if (!root._syncingDraft && root.selectedPeer)
+                      root.setDraft(root.selectedPeer, text)
+                  }
+                  Keys.onPressed: function(event) { keys.fieldKeys(event) }
+                  onAccepted: if (root.send(composeField.text)) {
+                    root._syncingDraft = true
+                    composeField.text = ""
+                    root._syncingDraft = false
+                  }
                 }
-                Keys.onPressed: function(event) { keys.fieldKeys(event) }
-                onAccepted: if (root.send(composeField.text)) {
-                  root._syncingDraft = true
-                  composeField.text = ""
-                  root._syncingDraft = false
+
+                Button {
+                  id: chatPayBtn
+                  visible: root.walletConnected
+                  anchors.verticalCenter: composeField.verticalCenter
+                  text: "⚡"
+                  active: root.chatPayOpen
+                  bordered: true
+                  fontFamily: root.fontFamily
+                  tooltipText: "Send or request sats in this chat"
+                  onClicked: root.openChatPay("pay")
                 }
               }
             }
@@ -1373,7 +2196,7 @@ Panel {
             anchors.rightMargin: Style.space(10)
             anchors.verticalCenter: parent.verticalCenter
             text: root.statusText !== "" ? root.statusText
-              : "n new · / filter · ↑↓ switch · i type · r relays · c copy npub"
+              : "n new · / filter · ↑↓ switch · i type · w wallet · r relays · c copy npub"
             textFormat: Text.PlainText
             elide: Text.ElideRight
             color: root.statusError ? Commons.Color.urgent : root.dim

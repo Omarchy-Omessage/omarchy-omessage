@@ -12,6 +12,7 @@ struct ContactRow {
     nickname: Option<String>,
     nip05: Option<String>,
     profile_name: Option<String>,
+    lud16: Option<String>,
     accepted: bool,
     last_ts: i64,
     unread: i64,
@@ -90,6 +91,12 @@ impl Store {
             .exists([])?;
         if !has_profile_fetched_at {
             conn.execute_batch("ALTER TABLE contacts ADD COLUMN profile_fetched_at INTEGER;")?;
+        }
+        let has_lud16: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('contacts') WHERE name='lud16'")?
+            .exists([])?;
+        if !has_lud16 {
+            conn.execute_batch("ALTER TABLE contacts ADD COLUMN lud16 TEXT;")?;
         }
         Ok(Self { conn })
     }
@@ -289,12 +296,21 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_profile_name(&self, pubkey: &str, name: &str) -> anyhow::Result<()> {
+    pub fn set_profile_info(&self, pubkey: &str, name: &str, lud16: &str) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE contacts SET profile_name=?2, profile_fetched_at=strftime('%s','now') WHERE pubkey=?1",
-            params![pubkey, name],
+            "UPDATE contacts
+             SET profile_name=?2,
+                 lud16=?3,
+                 profile_fetched_at=strftime('%s','now')
+             WHERE pubkey=?1",
+            params![pubkey, name, lud16],
         )?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn set_profile_name(&self, pubkey: &str, name: &str) -> anyhow::Result<()> {
+        self.set_profile_info(pubkey, name, "")
     }
 
     /// Record a profile lookup attempt without wiping an existing profile name.
@@ -302,6 +318,7 @@ impl Store {
         self.conn.execute(
             "UPDATE contacts
              SET profile_name = COALESCE(profile_name, ''),
+                 lud16 = COALESCE(lud16, ''),
                  profile_fetched_at = strftime('%s','now')
              WHERE pubkey=?1",
             params![pubkey],
@@ -318,13 +335,14 @@ impl Store {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    /// Accepted contacts whose profile has never been fetched, missed longer
-    /// ago than `miss_retry_secs`, or is older than `refresh_secs`.
+    /// Accepted contacts whose profile/lud16 has never been fetched, missed
+    /// longer ago than `miss_retry_secs`, or is older than `refresh_secs`.
     pub fn contacts_needing_profile(&self, miss_retry_secs: i64, refresh_secs: i64) -> anyhow::Result<Vec<String>> {
         let mut st = self.conn.prepare(
             "SELECT pubkey FROM contacts
              WHERE accepted=1 AND (
                profile_name IS NULL
+               OR lud16 IS NULL
                OR (profile_name = '' AND (profile_fetched_at IS NULL OR profile_fetched_at < strftime('%s','now') - ?1))
                OR (profile_name != '' AND (profile_fetched_at IS NULL OR profile_fetched_at < strftime('%s','now') - ?2))
              )",
@@ -436,7 +454,7 @@ impl Store {
         to_npub: &dyn Fn(&str) -> String,
     ) -> anyhow::Result<Vec<Value>> {
         let mut st = self.conn.prepare(
-            "SELECT c.pubkey, c.name, c.nip05, c.profile_name, c.accepted,
+            "SELECT c.pubkey, c.name, c.nip05, c.profile_name, c.lud16, c.accepted,
                     COALESCE((SELECT MAX(created_at) FROM messages m WHERE m.peer=c.pubkey), c.added_at) AS last_ts,
                     (SELECT COUNT(*) FROM messages m WHERE m.peer=c.pubkey AND m.read=0 AND m.outgoing=0) AS unread
              FROM contacts c WHERE ?1 IS NULL OR c.pubkey=?1 ORDER BY last_ts DESC",
@@ -448,9 +466,10 @@ impl Store {
                     nickname: r.get(1)?,
                     nip05: r.get(2)?,
                     profile_name: r.get(3)?,
-                    accepted: r.get::<_, i64>(4)? == 1,
-                    last_ts: r.get(5)?,
-                    unread: r.get(6)?,
+                    lud16: r.get(4)?,
+                    accepted: r.get::<_, i64>(5)? == 1,
+                    last_ts: r.get(6)?,
+                    unread: r.get(7)?,
                 })
             })?
             .filter_map(Result::ok)
@@ -490,6 +509,7 @@ impl Store {
                 "name": display,
                 "nickname": c.nickname.unwrap_or_default(),
                 "nip05": c.nip05.unwrap_or_default(),
+                "lud16": if c.accepted { c.lud16.unwrap_or_default() } else { String::new() },
                 "request": !c.accepted,
                 "lastTs": c.last_ts,
                 "unread": c.unread,
@@ -734,6 +754,15 @@ mod tests {
         // Touching does not wipe an existing name.
         st.touch_profile_fetched("p1").unwrap();
         assert_eq!(convs(&st)[0]["name"], "Alice");
+
+        // Contacts migrated before lud16 existed (lud16 IS NULL) are picked up immediately.
+        st.conn
+            .execute("UPDATE contacts SET lud16=NULL WHERE pubkey='p1'", [])
+            .unwrap();
+        assert_eq!(st.contacts_needing_profile(3600, 86_400).unwrap(), vec!["p1"]);
+        st.set_profile_info("p1", "Alice", "alice@getalby.com").unwrap();
+        assert!(st.contacts_needing_profile(3600, 86_400).unwrap().is_empty());
+        assert_eq!(convs(&st)[0]["lud16"], "alice@getalby.com");
     }
 
     #[test]

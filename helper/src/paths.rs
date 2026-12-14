@@ -44,6 +44,10 @@ pub fn key_path() -> PathBuf {
     data_dir().join("identity.key")
 }
 
+pub fn wallet_path() -> PathBuf {
+    data_dir().join("wallet.nwc")
+}
+
 pub fn db_path() -> PathBuf {
     data_dir().join("messages.db")
 }

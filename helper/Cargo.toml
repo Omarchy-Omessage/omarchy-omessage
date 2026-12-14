@@ -6,7 +6,7 @@ rust-version = "1.89"
 
 [dependencies]
 anyhow = "1.0.104"
-nostr = { version = "0.45", features = ["nip59", "nip44", "os-rng"] }
+nostr = { version = "0.45", features = ["nip59", "nip44", "nip47", "os-rng"] }
 nostr-sdk = "0.45"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

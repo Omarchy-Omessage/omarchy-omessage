@@ -23,9 +23,16 @@ sign-up, phone number or email, and no server of ours in the middle.
   machine unless you back it up.
 - **Unread badge in the bar.** Left click opens the chat panel, middle click
   starts a new chat, right click marks everything read.
-- **Chat panel.** Conversation list, threads, compose, and new chats by npub
-  or NIP-05 address (`name@example.com`). Keyboard first: `n` new chat,
-  `↑/↓` or `j/k` switch, `i` type, `c` copy your npub, `Esc` close.
+- **Chat panel.** Conversation list, threads, compose, per-chat drafts,
+  sidebar filter (`/`), bubble click-to-copy, contact actions (copy npub,
+  rename, block, delete), and new chats by npub or NIP-05 address
+  (`name@example.com`). Keyboard first: `n` new chat, `/` filter, `↑/↓` or
+  `j/k` switch, `i` type, `w` wallet, `r` relays, `c` copy your npub, `Esc`
+  close.
+- **Lightning wallet (NWC / NIP-47).** Connect an existing Lightning wallet
+  (Alby Hub, Primal, Zeus, CoinoS, etc.) with a budgeted
+  `nostr+walletconnect://` URI to see your balance, send/receive Lightning
+  payments, and pay or request sats directly inside accepted chats.
 - **Message requests and blocking.** Messages from people who aren't in your
   contacts wait under **Requests**, where you can accept, block or delete them.
 - **Desktop notifications** for new messages.
@@ -127,7 +134,12 @@ omessaged id                                 your npub
 omessaged send <npub|nip05> < message.txt    send a message (text on stdin)
 omessaged add <npub|nip05> [name]            add a contact
 omessaged accept|block|unblock|delete <npub>
+omessaged read <who>                         mark a conversation read
+omessaged read-all                           mark all conversations read
 omessaged retry <message-id>                 resend a failed message
+omessaged wallet-connect < nwc.txt           connect a NIP-47 NWC wallet (URI on stdin)
+omessaged wallet-disconnect                  disconnect and remove saved NWC URI
+omessaged wallet-balance                     refresh and print wallet status
 omessaged snapshot                           JSON state
 omessaged rpc                                one JSON request on stdin
 ```
@@ -146,7 +158,8 @@ Relays are set in `~/.config/omessage/config.json`:
   "relays": ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"],
   "inbox_relays": ["wss://relay.damus.io", "wss://nos.lol"],
   "discovery_relays": ["wss://purplepag.es", "wss://relay.nos.social"],
-  "notifications": true
+  "notifications": true,
+  "wallet_max_send_sats": 100000
 }
 ```
 
@@ -224,6 +237,7 @@ own: put its `wss://` URL first in `inbox_relays`.
 | Path | What |
 |------|------|
 | `~/.local/share/omessage/identity.key` | This device's secret key (hex), mode `0600` |
+| `~/.local/share/omessage/wallet.nwc` | Optional NWC wallet URI, mode `0600` |
 | `~/.local/share/omessage/messages.db` | Local message store, mode `0600` |
 | `~/.local/share/omessage/bin/omessaged` | The helper binary |
 | `~/.config/omessage/config.json` | Relay settings |
