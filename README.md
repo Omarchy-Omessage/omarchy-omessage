@@ -2,156 +2,156 @@
 
 # 󰍡 Omessage
 
-**Private, end-to-end encrypted messaging built into your Omarchy bar.**
+**Private, end-to-end encrypted messaging & Bitcoin Lightning payments — built straight into your Omarchy bar.**
+
+[![Protocol: NIP-17](https://img.shields.io/badge/Nostr-NIP--17%20E2E-7c3aed?style=flat-square)](https://github.com/nostr-protocol/nips/blob/master/17.md)
+[![Wallet: NIP-47 NWC](https://img.shields.io/badge/Lightning-NIP--47%20NWC-f59e0b?style=flat-square)](https://github.com/nostr-protocol/nips/blob/master/47.md)
+[![Built with Rust & QML](https://img.shields.io/badge/Built%20with-Rust%20%2B%20QML-10b981?style=flat-square)](#how-it-works)
+[![License: MIT](https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square)](LICENSE)
+
+[Install](#install) · [Lightning Wallet](#lightning-wallet-nwc) · [Keyboard Shortcuts](#keyboard-shortcuts) · [Privacy & Security](#privacy-and-security) · [CLI](#command-line)
+
+<br>
 
 <img src="preview.png" alt="The Omessage chat panel open under the Omarchy bar" width="820">
 
 </div>
 
-Omessage is an iMessage-style messenger for [Omarchy](https://omarchy.org). Your
-Omarchy install *is* your account: the first time it runs, it creates a Nostr
-identity for this device, and you chat with people by their npub. There's no
-sign-up, phone number or email, and no server of ours in the middle.
+---
 
-## Features
+Omessage is an iMessage-style private messenger for [Omarchy](https://omarchy.org). Your Omarchy install *is* your account: on first run it creates a per-device Nostr identity so you can message anyone by `npub` or NIP-05 address—and optionally connect a Bitcoin Lightning wallet via **NWC (NIP-47)** to send and request sats right inside your chats. No sign-up, no phone number, no email, and no central server.
 
-- **End-to-end encrypted DMs.** Messages are Nostr private direct messages
-  ([NIP-17](https://github.com/nostr-protocol/nips/blob/master/17.md): NIP-44
-  encryption inside NIP-59 gift wraps). Relays can't read them or see who sent
-  them.
-- **Per-device identity.** A key is created on first run and never leaves the
-  machine unless you back it up.
-- **Unread badge in the bar.** Left click opens the chat panel, middle click
-  starts a new chat, right click marks everything read.
-- **Chat panel.** Conversation list, threads, compose, per-chat drafts,
-  sidebar filter (`/`), bubble click-to-copy, contact actions (copy npub,
-  rename, block, delete), and new chats by npub or NIP-05 address
-  (`name@example.com`). Keyboard first: `n` new chat, `/` filter, `↑/↓` or
-  `j/k` switch, `i` type, `w` wallet, `r` relays, `c` copy your npub, `Esc`
-  close.
-- **Lightning wallet (NWC / NIP-47).** Connect an existing Lightning wallet
-  (Alby Hub, Primal, Zeus, CoinoS, etc.) with a budgeted
-  `nostr+walletconnect://` URI to see your balance, send/receive Lightning
-  payments, and pay or request sats directly inside accepted chats.
-- **Message requests and blocking.** Messages from people who aren't in your
-  contacts wait under **Requests**, where you can accept, block or delete them.
-- **Desktop notifications** for new messages.
-- **No account needed.** It's plain Nostr, so you can also talk to people on
-  other NIP-17 apps (0xchat, Amethyst and others).
+| Zero Accounts | True E2E Privacy | Built-in Lightning | Keyboard-First |
+| :--- | :--- | :--- | :--- |
+| Per-device Nostr key generated locally on first run. Works with 0xchat, Amethyst & any NIP-17 client. | NIP-44 encryption inside NIP-59 gift wraps with throwaway NIP-42 AUTH keys and delayed self-copies. | Connect Alby Hub, Primal, Zeus, or CoinoS via NWC with wallet budgets + local spend caps. | Navigate threads, filter chats, copy npubs, inspect relays, and pay sats without leaving the keyboard. |
+
+---
+
+## Highlights
+
+- **End-to-end encrypted DMs (NIP-17):** Messages are NIP-44 encrypted inside NIP-59 gift wraps with randomized timestamps. Relays cannot read message content or see who sent it.
+- **Bitcoin Lightning Wallet (NIP-47 NWC):** Connect any NWC-compatible wallet using a budgeted `nostr+walletconnect://` URI—Omessage never holds your seed phrase.
+  - Live sat balance in the panel header with one-click **Hide / Show** privacy toggle.
+  - **Send** to BOLT-11 invoices (`lnbc…`) or Lightning Addresses (`name@domain`), **Receive** invoices, and browse recent **History**.
+  - **In-chat Pay & Request:** Click `⚡` next to the compose box to pay a contact's Nostr Lightning Address (`lud16`) or drop a payment request directly into the thread.
+  - **One-click invoice payment:** Incoming BOLT-11 invoices in accepted chats show a 2-step `⚡ Pay X sats` action right below the bubble.
+- **Polished daily-driver chat panel:**
+  - **Per-chat drafts** preserved when switching conversations (never accidentally send a draft to the wrong person).
+  - **Grouped bubbles & day dividers** (*Today*, *Yesterday*, locale dates) with smart scroll pinning.
+  - **Click-to-copy bubbles** via `wl-copy` stdin so message text never hits `argv`.
+  - **Instant sidebar filter** (`/`) and inline contact management (**Copy npub**, **Rename**, **Block**, **Delete**).
+  - **Live relay inspector** (`r`) showing each relay's status and `inbox` tag.
+- **Spam-resistant Message Requests:** Strangers land under **Requests** with hidden profile names and hidden `lud16` addresses, a single generic notification, and zero clickable payment actions until you explicitly **Accept**.
+- **Smart desktop notifications:** Native D-Bus notifications for new messages that automatically stay quiet for whichever chat you currently have open and focused.
+
+---
 
 ## Install
 
-Requirements: Omarchy with the Quattro shell, plus a systemd user session, a
-notification daemon (D-Bus), `curl` and `wl-copy`. These all ship with Omarchy.
+Requirements: Omarchy with the Quattro shell, a systemd user session, D-Bus notifications, `curl`, and `wl-copy` (all included with Omarchy).
 
-**1. Add the plugin:**
+### 1. Add the plugin
 
 ```bash
 omarchy plugin add https://github.com/Omarchy-Omessage/omarchy-omessage --enable
 ```
 
-**2. Install the helper.** Omessage needs a small background service,
-`omessaged`, which holds your key, talks to the relays and stores messages.
-Pick one option:
+### 2. Install the `omessaged` helper
 
-- **Build it from source** (needs Rust 1.89 or newer, from the Arch `rust`
-  package; the first build takes a few minutes):
+Omessage uses a lightweight Rust background service (`omessaged`) to manage your key, relay pools, SQLite store, and optional NWC wallet connection.
 
-  ```bash
-  ~/.config/omarchy/plugins/io.github.omarchy-omessage.omessage/install.sh
-  ```
+**Option A — Build from source** *(recommended, requires Arch `rust` 1.89+)*:
 
-  The **Install helper** button in the panel runs this same script in a
-  terminal.
-
-- **Use the prebuilt x86_64 binary** from the
-  [latest release](https://github.com/Omarchy-Omessage/omarchy-omessage/releases/latest):
-
-  ```bash
-  (
-    set -euo pipefail
-    cd "$(mktemp -d)"
-    url=https://github.com/Omarchy-Omessage/omarchy-omessage/releases/latest/download
-    curl -fLO "$url/omessaged-x86_64-linux"
-    curl -fLO "$url/omessaged-x86_64-linux.sha256"
-    sha256sum -c omessaged-x86_64-linux.sha256
-    OMESSAGE_HELPER_BIN="$PWD/omessaged-x86_64-linux" \
-    OMESSAGE_HELPER_SHA256="$(cut -d' ' -f1 omessaged-x86_64-linux.sha256)" \
-      ~/.config/omarchy/plugins/io.github.omarchy-omessage.omessage/install.sh
-  )
-  ```
-
-  Everything stops at the first failed step. `install.sh` checks the binary
-  against `OMESSAGE_HELPER_SHA256` again and refuses a mismatch, and it makes
-  sure the binary runs before it touches the installed helper or the service.
-
-`install.sh` copies the helper to `~/.local/share/omessage/bin/`, installs and
-starts the `omessaged` user service, and prints your npub. No sudo is needed,
-and it doesn't change any Omarchy configuration. After `omarchy plugin update`,
-run `install.sh` again to update the helper.
-
-The unit file is regenerated on every install. To customize the service, use
-a drop-in (`systemctl --user edit omessaged`), which survives reinstalls. If
-the unit file itself was edited, `install.sh` saves it as
-`omessaged.service.bak-<date>` before replacing it.
-
-## Usage
-
-1. Click the 󰍡 icon in the bar.
-2. Click your npub in the header (or press `c`) to copy it, then share it with
-   friends.
-3. Press `n`, paste a friend's npub or NIP-05 address, optionally add a name,
-   and press Enter.
-
-**Message requests.** Anyone who knows your npub can write to you, so messages
-from people who aren't in your contacts go under **Requests**:
-
-- A request shows only the sender's short npub. Their self-chosen profile name
-  is never shown (or even fetched) until you accept, so nobody can pose as
-  "Mom".
-- A new request raises one generic "New message request" notification with
-  none of the sender's text. It doesn't count toward the unread badge; the
-  bar shows a dot instead.
-- **Accept** moves the sender to your conversations, **Block** deletes the
-  request and silently drops their future messages, and **Delete** removes it
-  (they can write again).
-- Requests are capped at 50 senders with 20 messages each, oldest first out.
-
-Starting a chat with someone, or replying, accepts them. A message that no
-relay accepted shows "not delivered · retry"; click it to send it again.
-
-**Back up your key.** Your identity lives only on this device. **Back up key**
-(click twice to confirm) writes your `nsec` to
-`~/omessage-key-backup-<id>.txt` with mode `0600`, or run
-`omessaged export-key --out <path>`. Anyone with it can read your messages and
-send as you. To restore on a fresh install, stop the service and run
-`omessaged import-key < backup.txt` before starting it again.
-
-### Command line
-
-```
-omessaged id                                 your npub
-omessaged send <npub|nip05> < message.txt    send a message (text on stdin)
-omessaged add <npub|nip05> [name]            add a contact
-omessaged accept|block|unblock|delete <npub>
-omessaged read <who>                         mark a conversation read
-omessaged read-all                           mark all conversations read
-omessaged retry <message-id>                 resend a failed message
-omessaged wallet-connect < nwc.txt           connect a NIP-47 NWC wallet (URI on stdin)
-omessaged wallet-disconnect                  disconnect and remove saved NWC URI
-omessaged wallet-balance                     refresh and print wallet status
-omessaged snapshot                           JSON state
-omessaged rpc                                one JSON request on stdin
+```bash
+~/.config/omarchy/plugins/io.github.omarchy-omessage.omessage/install.sh
 ```
 
-Message text is only accepted on stdin (`echo 'hi' | omessaged send <npub>`),
-because other local users can read every process's arguments. To keep the
-recipient out of the process list too, send a request through `rpc`, as the
-panel does: `echo '{"cmd":"send","to":"npub1…","text":"hi"}' | omessaged rpc`.
+> You can also click the **Install helper** button directly inside the Omessage panel.
 
-### Relays
+<details>
+<summary><strong>Option B — Use the verified prebuilt x86_64 binary</strong></summary>
 
-Relays are set in `~/.config/omessage/config.json`:
+```bash
+(
+  set -euo pipefail
+  cd "$(mktemp -d)"
+  url=https://github.com/Omarchy-Omessage/omarchy-omessage/releases/latest/download
+  curl -fLO "$url/omessaged-x86_64-linux"
+  curl -fLO "$url/omessaged-x86_64-linux.sha256"
+  sha256sum -c omessaged-x86_64-linux.sha256
+  OMESSAGE_HELPER_BIN="$PWD/omessaged-x86_64-linux" \
+  OMESSAGE_HELPER_SHA256="$(cut -d' ' -f1 omessaged-x86_64-linux.sha256)" \
+    ~/.config/omarchy/plugins/io.github.omarchy-omessage.omessage/install.sh
+)
+```
+
+`install.sh` verifies `OMESSAGE_HELPER_SHA256` again and tests that the binary executes before touching your installed binary or systemd unit.
+
+</details>
+
+`install.sh` installs `~/.local/share/omessage/bin/omessaged`, enables `omessaged.service`, and prints your `npub`—no `sudo` required. After `omarchy plugin update`, re-run `install.sh` (or click **Update helper** in the panel if a version mismatch is detected).
+
+<details>
+<summary>Customizing the systemd unit</summary>
+
+The unit file is regenerated on every install. Put local overrides in a drop-in (`systemctl --user edit omessaged`), which survives reinstalls. If the unit file itself was edited, `install.sh` backs it up to `omessaged.service.bak-<date>` first.
+
+</details>
+
+---
+
+## Keyboard Shortcuts
+
+### Bar Icon
+| Action | Effect |
+| :--- | :--- |
+| **Left click** | Open / close the chat panel |
+| **Middle click** | Open panel directly in **New chat** |
+| **Right click** | Mark all conversations read (`read_all`) |
+
+### Inside the Panel
+| Key | Action |
+| :--- | :--- |
+| `n` or `Ctrl+N` | Start a new chat (`npub` or NIP-05 `name@domain`) |
+| `/` or `Ctrl+F` | Filter conversations in the sidebar |
+| `↑` / `↓` or `j` / `k` | Switch conversations (`Ctrl+J` / `Ctrl+K` while typing) |
+| `i` | Focus the compose box |
+| `w` | Open / close the **Lightning Wallet** view |
+| `r` | Open / close the **Relays** status view |
+| `c` | Copy your `npub` to the clipboard |
+| `Esc` | Exit current overlay/input, or close the panel |
+
+---
+
+## Lightning Wallet (NWC)
+
+Omessage integrates Bitcoin Lightning via **Nostr Wallet Connect ([NIP-47](https://github.com/nostr-protocol/nips/blob/master/47.md))**—your wallet keeps custody of your funds and enforces your chosen spending budget while Omessage acts as a clean desktop interface.
+
+### Connecting a wallet
+1. Create a budgeted NWC connection in a supported wallet (**Alby Hub**, **Primal**, **Zeus**, **CoinoS**, etc.) and copy its `nostr+walletconnect://…` URI.
+2. Open Omessage, press `w` (or click `⚡` in the header), paste the URI into the masked input, and click **Connect wallet**.
+3. Your balance appears in the header (`⚡ 42,500`), and the `⚡` button appears next to the compose bar in every accepted conversation.
+
+### Safety guardrails
+- **No seed phrase in Omessage:** Only your revocable NWC URI is stored (`~/.local/share/omessage/wallet.nwc`, mode `0600`).
+- **Dual spending limits:** Your wallet enforces its NWC budget *and* `omessaged` enforces a local per-payment cap (`wallet_max_send_sats`, default `100,000` sats in `~/.config/omessage/config.json`).
+- **2-step confirmation:** Every outgoing payment (Wallet Send, in-chat Pay, and incoming invoice Pay) requires explicit confirmation showing exact sats and recipient.
+- **Exact amount verification:** Invoices fetched from Lightning Addresses (`lud16`) are checked to exact millisatoshi precision before paying.
+- **Requests locked down:** Message requests never fetch `lud16` addresses or show clickable payment actions.
+
+---
+
+## Usage & Key Backup
+
+- **Message requests:** Senders outside your contacts wait under **Requests** (capped at 50 senders × 20 messages). Their profile name and `lud16` stay hidden until you click **Accept**; **Block** deletes and silently drops future messages; **Delete** removes the request.
+- **Failed deliveries:** Messages no relay accepted show `not delivered · retry`—clicking it invalidates stale cached relays, re-discovers the recipient's inbox relays, and resends.
+- **Back up your identity:** Click **Back up key** twice to save your `nsec` to `~/omessage-key-backup-<id>.txt` (`0600`), or run `omessaged export-key --out <path>`. To restore on a fresh machine, stop `omessaged` and run `omessaged import-key < backup.txt` before starting it again.
+
+---
+
+## Configuration
+
+Settings live in `~/.config/omessage/config.json`:
 
 ```json
 {
@@ -163,128 +163,102 @@ Relays are set in `~/.config/omessage/config.json`:
 }
 ```
 
-`inbox_relays` is published as your NIP-17 DM relay list (kind 10050), so other
-clients know where to deliver to you. Outgoing messages go to the recipient's
-kind 10050 relays, then their NIP-65 read relays, then your own relays. A copy
-of each message is also wrapped to you and kept on your inbox relays. Restart
-the service after editing (`systemctl --user restart omessaged`). If the file
-can't be read or isn't valid JSON, the service refuses to start (see
-`journalctl --user -u omessaged`) rather than falling back to the defaults;
-the file is only created when it doesn't exist.
+- `inbox_relays` is published as your public NIP-17 DM relay list (kind `10050`). Put a self-hosted relay first if you run one.
+- `wallet_max_send_sats` caps each outgoing Lightning payment locally (`0` relies solely on your wallet's NWC budget).
+- Restart after editing: `systemctl --user restart omessaged`. Invalid JSON fails fast instead of silently falling back to public defaults.
 
-A self-hosted, always-on Omessage relay is planned. You can already run your
-own: put its `wss://` URL first in `inbox_relays`.
+---
 
-## Privacy and security
+## Command Line
 
-- **What relays see.** Relays store encrypted gift wraps addressed to your
-  npub, with randomized timestamps. They can't read the content or see who
-  sent a message, but they do see your IP address, which npub a wrap is for,
-  and roughly how large it is. Your kind 10050 inbox relay list is public.
-  Omessage publishes only that list and gift-wrapped DMs; it never posts
-  public notes.
-- **Relay authentication (NIP-42).** Your key answers AUTH only on the
-  connections to your own relays (`inbox_relays` and `relays`), which only
-  read messages addressed to you and store your own copies. Each message you
-  send goes out on a fresh connection; if a relay asks it to authenticate, it
-  uses a throwaway key, so the relay can't tie the wrap or its recipient to
-  your key. Lookups (profiles, relay lists) use connections that never
-  authenticate. Your own copy of a sent message is stored 5–60 seconds later,
-  so a relay can't pair the two wraps by timing alone. A relay that sees all
-  of these connections can still link them by IP address; use a VPN or Tor if
-  that matters to you.
-- **Other lookups.** Profiles of your accepted contacts are fetched from
-  relays, and NIP-05 addresses are looked up with `curl` on the address's own
-  domain (no `~/.curlrc`, no redirects).
-- **Process list.** Message text, contacts and NIP-05 addresses never appear
-  in command-line arguments: the panel sends requests to the helper on stdin,
-  notifications go straight to the desktop's D-Bus notification service, and
-  the NIP-05 URL is passed to `curl` on stdin. Notifications for accepted
-  contacts show the message text; set `"notifications": false` to turn them
-  off.
-- **Your key** is stored unencrypted (hex) in
-  `~/.local/share/omessage/identity.key` with mode `0600`, next to the message
-  database (also `0600`). Anyone with access to your user account can read
-  both. NIP-17 has no forward secrecy: if the key leaks, past messages can be
-  decrypted.
-- **Local only.** No telemetry, analytics or third-party servers beyond the
-  Nostr relays you configure. Messages are stored only on this device and on
-  relays.
-- **Not sandboxed.** Like every Omarchy plugin, the QML runs inside your shell
-  with your user's permissions, and the helper runs as your systemd user
-  service. Review the code before installing.
-- Untrusted text (messages, names) is rendered as plain text and sanitized
-  before it reaches notifications. Messages are limited to 16 KiB.
-
-## How it works
-
-```
- Omarchy shell (QML plugin)  ──omessaged watch / rpc───▶  omessaged (systemd --user)
-   BarWidget.qml, Panel.qml        unix socket in            keys · relays · NIP-17
-                                   $XDG_RUNTIME_DIR           SQLite · D-Bus
-                                                                   │
-                                                          wss:// Nostr relays
+```bash
+omessaged id                                 # print your npub
+omessaged send <npub|nip05> < message.txt    # send a NIP-17 DM (text on stdin)
+omessaged add <npub|nip05> [name]            # add a contact
+omessaged rename <npub> <name>               # set a contact nickname
+omessaged accept|block|unblock|delete <npub> # manage contacts & requests
+omessaged read <npub>                        # mark one conversation read
+omessaged read-all                           # mark all conversations read
+omessaged retry <message-id>                 # resend a failed message
+omessaged wallet-connect < nwc.txt           # connect NIP-47 NWC wallet (URI on stdin)
+omessaged wallet-disconnect                  # disconnect and remove saved NWC URI
+omessaged wallet-balance                     # refresh and print wallet status
+omessaged snapshot                           # print full JSON state
+omessaged rpc                                # run one JSON RPC request from stdin
 ```
 
-- **Plugin** (`BarWidget.qml`, `Panel.qml`, `Model.js`): a `bar-widget` with a
-  built-in chat panel. It runs no network code itself: it streams state from
-  `omessaged watch` and sends each action to `omessaged rpc` as JSON on stdin.
-- **Helper** (`helper/`, Rust, [nostr-sdk](https://crates.io/crates/nostr-sdk)):
-  keeps relay connections, unwraps incoming gift wraps, stores messages in
-  SQLite, publishes your inbox relay list and sends desktop notifications over
-  D-Bus.
+---
 
-| Path | What |
-|------|------|
-| `~/.local/share/omessage/identity.key` | This device's secret key (hex), mode `0600` |
-| `~/.local/share/omessage/wallet.nwc` | Optional NWC wallet URI, mode `0600` |
-| `~/.local/share/omessage/messages.db` | Local message store, mode `0600` |
-| `~/.local/share/omessage/bin/omessaged` | The helper binary |
-| `~/.config/omessage/config.json` | Relay settings |
-| `~/.config/systemd/user/omessaged.service` | The user service |
-| `$XDG_RUNTIME_DIR/omessage/omessaged.sock` | Control socket (owner only) |
+## Privacy and Security
 
-## Uninstall
+- **Isolated relay pools:**
+  - *Your inbox/reader pool* subscribes to gift wraps addressed to you and is the only pool that answers NIP-42 AUTH with your identity key.
+  - *Outgoing sends* use a fresh short-lived connection per message with a throwaway AUTH key; your own backup copy is persisted in SQLite and published 5–60 seconds later so relays can't correlate wraps by timing.
+  - *Lookups* (profiles, kind `10050` / NIP-65 relay lists) never authenticate.
+  - *NWC wallet traffic* runs on its own isolated `nostr-sdk` client connected solely to the relay(s) in your NWC URI, supporting both `nip44_v2` and `nip04`.
+- **No secrets or message text in `argv`:** Panel RPCs, `wl-copy` bubble copies, NIP-05 / LNURL-pay `curl` URLs (`-q --proto =https --max-redirs 0 -K -`), and `wallet-connect` URIs all travel over stdin; notifications go straight over D-Bus.
+- **Threat model honesty:**
+  - Relays still see your IP address and wrap sizes (use a VPN or Tor if needed).
+  - `~/.local/share/omessage/identity.key`, `wallet.nwc`, and `messages.db` are stored with `0600` permissions readable by your user account (NIP-17 does not provide forward secrecy).
+  - Like every Omarchy plugin, QML runs inside `omarchy-shell` with your user's permissions. All untrusted text is rendered as `Text.PlainText` and sanitized before D-Bus notifications; messages are capped at 16 KiB.
+  - Zero telemetry, analytics, or third-party servers beyond the relays and Lightning endpoints you choose.
+
+---
+
+## How It Works
+
+```text
+ Omarchy shell (QML plugin)   ──omessaged watch / rpc──▶   omessaged (systemd --user)
+  BarWidget.qml · Panel.qml        unix socket in            keys · NIP-17 · SQLite · D-Bus
+          Model.js                 $XDG_RUNTIME_DIR            │                   │
+                                                        DM/lookup relays     isolated NWC relay
+                                                        (wss:// Nostr)       (NIP-47 Lightning)
+```
+
+| Path | Purpose |
+| :--- | :--- |
+| `~/.local/share/omessage/identity.key` | Device Nostr secret key (hex), `0600` |
+| `~/.local/share/omessage/wallet.nwc` | Optional NWC wallet URI, `0600` |
+| `~/.local/share/omessage/messages.db` | Local SQLite message & contact store, `0600` |
+| `~/.local/share/omessage/bin/omessaged` | Compiled Rust helper binary |
+| `~/.config/omessage/config.json` | Relay, notification & spend-cap settings |
+| `~/.config/systemd/user/omessaged.service` | User systemd service |
+| `$XDG_RUNTIME_DIR/omessage/omessaged.sock` | Owner-only Unix control socket |
+
+---
+
+## Build From Source & Uninstall
+
+<details>
+<summary><strong>Build & test locally</strong></summary>
+
+```bash
+cargo test --locked --manifest-path helper/Cargo.toml --target-dir ~/.cache/omessage/target
+cargo build --release --locked --manifest-path helper/Cargo.toml --target-dir ~/.cache/omessage/target
+tests/scripts_test.sh ~/.cache/omessage/target/release/omessaged
+```
+
+</details>
+
+<details>
+<summary><strong>Uninstall</strong></summary>
 
 ```bash
 ~/.config/omarchy/plugins/io.github.omarchy-omessage.omessage/uninstall.sh
 omarchy plugin remove io.github.omarchy-omessage.omessage
 ```
 
-`uninstall.sh` stops and disables the service, then checks that this
-installation's helper (`~/.local/share/omessage/bin/omessaged daemon`) is not
-still running, and stops it if it is. Helpers started from another path,
-including a desktop install while the script tests below are running, are left
-alone. If this installation's helper can't be stopped, nothing is removed and
-the script exits with an error. Your identity and messages stay in
-`~/.local/share/omessage`.
-Run `uninstall.sh --purge` to delete them too (it asks first; add `--yes` to
-skip the question). Back up your key before purging if you may want this
-identity again.
+Your identity and message history stay in `~/.local/share/omessage` unless you run `uninstall.sh --purge` (back up your key first).
 
-## Build from source
+</details>
 
-From the plugin directory (or a checkout of this repository):
-
-```bash
-cd helper
-cargo build --release --locked     # Rust 1.89+
-cargo test --release --locked
-cd .. && tests/scripts_test.sh helper/target/release/omessaged   # install/uninstall tests
-```
-
-`install.sh` does the same build in `~/.cache/omessage/target` and installs the
-result. Cargo fetches the crates pinned in `helper/Cargo.lock` (nostr-sdk,
-rusqlite with bundled SQLite, tokio, serde, zbus).
+---
 
 ## Limitations
 
-- One-to-one chats only, text only: no groups, attachments, reactions or read
-  receipts yet.
-- One device per identity. Importing the same key on a second machine works,
-  but there's no device-linking UI.
-- "Omarchy-only" is about distribution, not enforcement: the plugin runs inside
-  the Omarchy shell, but the protocol is open Nostr.
+- One-to-one text chats only (no group chats, attachments, reactions, or read receipts yet).
+- One device per Nostr identity (importing your `nsec` on a second machine works, but there is no device-linking UI).
+- NWC requires a connected Lightning wallet (no built-in on-chain/node seed custody by design).
 
 ## License
 
